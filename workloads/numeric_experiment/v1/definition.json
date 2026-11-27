@@ -1,0 +1,79 @@
+{
+  "name": "numeric_experiment",
+  "version": "1",
+  "description": "Seeded numerical smoothing experiment for exercising job execution and recovery.",
+  "image_repository": "experiment-runner/numeric-experiment",
+  "command": [
+    "python",
+    "/app/run.py",
+    "--parameters",
+    "/run/parameters.json",
+    "--output-dir",
+    "/output"
+  ],
+  "supported_platforms": ["linux/amd64", "linux/arm64"],
+  "input_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["seed", "input_size", "iterations"],
+    "properties": {
+      "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+      "input_size": {"type": "integer", "minimum": 8, "maximum": 2048},
+      "iterations": {"type": "integer", "minimum": 1, "maximum": 1000}
+    }
+  },
+  "result_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["parameters", "metrics"],
+    "properties": {
+      "parameters": {"$ref": "#/$defs/parameters"},
+      "metrics": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["mean", "stddev", "minimum", "maximum", "l2_norm"],
+        "properties": {
+          "mean": {"type": "number"},
+          "stddev": {"type": "number", "minimum": 0},
+          "minimum": {"type": "number"},
+          "maximum": {"type": "number"},
+          "l2_norm": {"type": "number", "minimum": 0}
+        }
+      }
+    },
+    "$defs": {
+      "parameters": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["seed", "input_size", "iterations"],
+        "properties": {
+          "seed": {"type": "integer", "minimum": 0, "maximum": 4294967295},
+          "input_size": {"type": "integer", "minimum": 8, "maximum": 2048},
+          "iterations": {"type": "integer", "minimum": 1, "maximum": 1000}
+        }
+      }
+    }
+  },
+  "artifacts": {
+    "required": ["metrics.json"],
+    "allowed": ["metrics.json", "values.csv"]
+  },
+  "resource_limits": {
+    "cpus": 1,
+    "memory_mib": 512,
+    "pids": 64,
+    "runtime_seconds": 120,
+    "scratch_mib": 32,
+    "upload_mib": 10,
+    "metrics_kib": 256
+  },
+  "execution": {
+    "network": "none",
+    "user": "10001:10001",
+    "read_only_root": true,
+    "no_new_privileges": true,
+    "drop_capabilities": true
+  }
+}

@@ -1,0 +1,2 @@
+-r workloads/numeric_experiment/v1/requirements.txt
+pytest==9.0.2
