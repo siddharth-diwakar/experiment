@@ -1,0 +1,206 @@
+"""Versioned human API for the durable-submission slice."""
+
+import base64
+import binascii
+import ipaddress
+import json
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime
+
+from fastapi import FastAPI, Header, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import create_engine, select, text, tuple_
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
+
+from .models import Job, User, WorkloadVersion
+from .service import ServiceError, submit_job
+from .settings import Settings
+
+
+class WorkloadRef(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str
+    version: str
+
+
+class JobRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    workload: WorkloadRef
+    parameters: dict
+    label: str | None = Field(default=None, max_length=128)
+    group_id: uuid.UUID | None = None
+
+
+def _error(request: Request, status: int, code: str, message: str, fields: dict | None = None) -> JSONResponse:
+    return JSONResponse(
+        status_code=status,
+        headers={"Retry-After": "5"} if status == 429 else None,
+        content={
+            "code": code,
+            "message": message,
+            "field_errors": fields,
+            "retryable": status in {429, 503},
+            "request_id": request.state.request_id,
+        },
+    )
+
+
+def _actor(request: Request, session: Session) -> User:
+    if not request.app.state.settings.demo_mode:
+        raise ServiceError(401, "AUTH_REQUIRED", "Human authentication is not configured")
+    try:
+        local = request.client is not None and ipaddress.ip_address(request.client.host).is_loopback
+    except ValueError:
+        local = False
+    if not local:
+        raise ServiceError(403, "DEMO_LOCAL_ONLY", "Demo access requires a loopback connection")
+    actor = session.scalar(select(User).where(User.github_numeric_id == 0, User.enabled.is_(True)))
+    if actor is None:
+        raise ServiceError(503, "DEMO_NOT_CONFIGURED", "Run the demo setup command first")
+    return actor
+
+
+def _job_data(job: Job) -> dict:
+    return {
+        "id": str(job.id),
+        "status": job.status,
+        "label": job.label,
+        "group_id": str(job.group_id) if job.group_id else None,
+        "owner_id": str(job.owner_id),
+        "workload": {"name": job.workload_version.name, "version": job.workload_version.version},
+        "parameters": job.resolved_parameters,
+        "limits": job.resolved_limits,
+        "attempt_count": job.attempt_count,
+        "max_attempts": job.max_attempts,
+        "created_at": job.created_at.isoformat(),
+        "finished_at": job.finished_at.isoformat() if job.finished_at else None,
+        "url": f"/v1/jobs/{job.id}",
+    }
+
+
+def _encode_cursor(job: Job) -> str:
+    raw = json.dumps([job.created_at.isoformat(), str(job.id)], separators=(",", ":")).encode()
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _decode_cursor(cursor: str) -> tuple[datetime, uuid.UUID]:
+    try:
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4))
+        timestamp, identifier = json.loads(raw)
+        moment = datetime.fromisoformat(timestamp)
+        if moment.tzinfo is None:
+            raise ValueError("cursor timestamp lacks timezone")
+        return moment, uuid.UUID(identifier)
+    except (ValueError, TypeError, IndexError, binascii.Error) as error:
+        raise ServiceError(422, "INVALID_CURSOR", "The jobs cursor is invalid") from error
+
+
+def create_app(settings: Settings | None = None) -> FastAPI:
+    settings = settings or Settings.from_environment()
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        yield
+        application.state.engine.dispose()
+
+    app = FastAPI(title="Experiment Runner", version="0.1.0", lifespan=lifespan)
+    app.state.settings = settings
+    app.state.engine = create_engine(settings.database_url, pool_pre_ping=True)
+
+    @app.middleware("http")
+    async def request_id(request: Request, call_next):
+        request.state.request_id = str(uuid.uuid4())
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = request.state.request_id
+        return response
+
+    @app.exception_handler(ServiceError)
+    async def service_error(request: Request, error: ServiceError):
+        return _error(request, error.status_code, error.code, str(error), error.field_errors)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error(request: Request, error: RequestValidationError):
+        fields = {".".join(map(str, item["loc"])): item["msg"] for item in error.errors()}
+        return _error(request, 422, "INVALID_REQUEST", "Request validation failed", fields)
+
+    @app.exception_handler(OperationalError)
+    async def database_unavailable(request: Request, error: OperationalError):
+        return _error(request, 503, "DATABASE_UNAVAILABLE", "Database is unavailable")
+
+    @app.get("/health/live")
+    def live():
+        return {"status": "ok"}
+
+    @app.get("/health/ready")
+    def ready():
+        with app.state.engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+        return {"status": "ok", "checks": ["database"]}
+
+    @app.get("/v1/workloads")
+    def workloads(request: Request):
+        with Session(app.state.engine) as session:
+            _actor(request, session)
+            versions = session.scalars(
+                select(WorkloadVersion)
+                .where(WorkloadVersion.enabled.is_(True))
+                .order_by(WorkloadVersion.name, WorkloadVersion.version)
+            ).all()
+            return {
+                "items": [
+                    {
+                        "name": version.name,
+                        "version": version.version,
+                        "description": version.description,
+                        "input_schema": version.input_schema,
+                        "resource_limits": version.resource_profile,
+                    }
+                    for version in versions
+                ]
+            }
+
+    @app.post("/v1/jobs")
+    def submit(request: Request, body: JobRequest, idempotency_key: str = Header(alias="Idempotency-Key")):
+        with Session(app.state.engine, expire_on_commit=False) as session:
+            with session.begin():
+                actor = _actor(request, session)
+                job, replay = submit_job(session, actor, body.model_dump(), idempotency_key)
+                data = _job_data(job)
+            return JSONResponse(status_code=200 if replay else 201, content=data)
+
+    @app.get("/v1/jobs/{job_id}")
+    def get_job(request: Request, job_id: uuid.UUID):
+        with Session(app.state.engine) as session:
+            actor = _actor(request, session)
+            job = session.scalar(select(Job).where(Job.id == job_id, Job.workspace_id == actor.workspace_id))
+            if job is None:
+                raise ServiceError(404, "JOB_NOT_FOUND", "Job not found")
+            return _job_data(job)
+
+    @app.get("/v1/jobs")
+    def list_jobs(
+        request: Request,
+        limit: int = Query(default=50, ge=1, le=100),
+        cursor: str | None = None,
+        status: str | None = None,
+    ):
+        with Session(app.state.engine) as session:
+            actor = _actor(request, session)
+            statement = select(Job).where(Job.workspace_id == actor.workspace_id)
+            if status:
+                allowed = {"QUEUED", "RUNNING", "RETRY_WAIT", "CANCEL_REQUESTED", "SUCCEEDED", "FAILED", "CANCELLED"}
+                if status not in allowed:
+                    raise ServiceError(422, "INVALID_STATUS", "Unknown job status")
+                statement = statement.where(Job.status == status)
+            if cursor:
+                timestamp, identifier = _decode_cursor(cursor)
+                statement = statement.where(tuple_(Job.created_at, Job.id) < (timestamp, identifier))
+            jobs = session.scalars(statement.order_by(Job.created_at.desc(), Job.id.desc()).limit(limit + 1)).all()
+            has_more = len(jobs) > limit
+            page = jobs[:limit]
+            return {"items": [_job_data(job) for job in page], "next_cursor": _encode_cursor(page[-1]) if has_more else None}
+
+    return app
