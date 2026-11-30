@@ -4,7 +4,7 @@ Experiment Runner is a private platform for submitting approved Python experimen
 
 ## Current state
 
-Part 1 provides the approved `numeric_experiment` v1 workload and its versioned input and result schemas. Part 2 adds PostgreSQL migrations, immutable workload registration, validated and idempotent submissions, and job reads. Part 3 adds worker credentials, attempt records, a host-side Docker supervisor, and validated metrics publication. Part 4 verifies concurrent claims, workspace capacity, worker compatibility, and claim retries against PostgreSQL. The API is currently for loopback development; pilot authentication comes later.
+Part 1 provides the approved `numeric_experiment` v1 workload and its versioned input and result schemas. Part 2 adds PostgreSQL migrations, immutable workload registration, validated and idempotent submissions, and job reads. Part 3 adds worker credentials, attempt records, a host-side Docker supervisor, and validated metrics publication. Part 4 verifies concurrent claims, workspace capacity, worker compatibility, and claim retries against PostgreSQL. Part 5 adds renewable leases, a reconciler, bounded retries, and stale-attempt rejection. The API is currently for loopback development; pilot authentication comes later.
 
 ## Run the reference workload locally
 
@@ -64,6 +64,13 @@ Run the API on loopback and submit a job:
 .venv/bin/uvicorn --factory experiment_runner.api:create_app --app-dir backend --host 127.0.0.1 --port 8000
 ```
 
+Start the reconciler in another terminal with the same database environment. It scans for lost assignments every two seconds and can also run one scan with `--once`.
+
+```sh
+set -a; . ./.env; set +a
+PYTHONPATH=backend .venv/bin/python -m experiment_runner.reconciler
+```
+
 ```sh
 curl -X POST http://127.0.0.1:8000/v1/jobs \
   -H 'Content-Type: application/json' -H 'Idempotency-Key: first-run' \
@@ -81,7 +88,7 @@ The response includes a stable job ID. Repeat the same request and key to retrie
 
 Each worker has one active assignment at a time. Claims obey the workspace's active lease limit, skip workload versions the worker does not support or that an operator has disabled, and replay the same assignment when a worker retries its claim request ID after losing a response. A successful empty claim returns 204 so the worker can poll again with a new request ID.
 
-This slice uses a fixed 180-second assignment deadline. Lease renewal, worker-loss recovery, cancellation, logs, and downloadable artifacts follow in later parts. The worker checks the optional `values.csv` file against output type and size limits, while only metrics are published in Part 3.
+Workers renew a 30-second lease every five seconds until the 180-second attempt deadline. The supervisor stops its container if renewal is denied or its local lease budget runs out. The reconciler marks expired or revoked assignments lost, schedules a replacement while the three-attempt budget remains, and records `ATTEMPTS_EXHAUSTED` on the job after the final loss. Temporary worker failures use a short increasing delay; workload failures remain terminal. Cancellation, logs, and downloadable artifacts follow in later parts. The worker checks the optional `values.csv` file against output type and size limits, while only metrics are published today.
 
 For PostgreSQL integration tests, create a disposable database named `experiment_test`, set `EXPERIMENT_RUNNER_TEST_DATABASE_URL` to its connection URL, and run `.venv/bin/python -m pytest`. The integration fixture truncates that database between tests. Set `EXPERIMENT_RUNNER_TEST_IMAGE_DIGEST` to the built image ID and ensure the Docker SDK can reach the daemon to include the real-container test. With the Compose database, the setup is:
 

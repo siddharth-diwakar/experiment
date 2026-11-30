@@ -1,4 +1,4 @@
-"""Durable control-plane records for submissions and future attempts."""
+"""Durable control-plane records for jobs, workers, and attempts."""
 
 import uuid
 from datetime import datetime
@@ -93,6 +93,7 @@ class Job(Base):
     ready_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     cancellation_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     authoritative_attempt_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    failure_code: Mapped[str | None] = mapped_column(String(50))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     parent_job_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("jobs.id"))

@@ -19,6 +19,10 @@ import httpx
 from jsonschema import Draft202012Validator, ValidationError
 
 
+HEARTBEAT_SECONDS = 5
+LEASE_SAFETY_SECONDS = 5
+
+
 def post_with_retry(client: httpx.Client, path: str, body: dict) -> httpx.Response:
     """Retry an uncertain response with the same request body."""
     for attempt in range(3):
@@ -31,6 +35,28 @@ def post_with_retry(client: httpx.Client, path: str, body: dict) -> httpx.Respon
                 raise
             time.sleep(0.5 * (attempt + 1))
     raise AssertionError("unreachable")
+
+
+def _local_lease_deadline(request_started: float, response: dict) -> float:
+    """Use server-provided lease time and the local monotonic request start."""
+    return request_started + max(0, response["lease_remaining_seconds"] - LEASE_SAFETY_SECONDS)
+
+
+def _renew_lease(client: httpx.Client, attempt_id: str, fence: int, local_deadline: float) -> tuple[dict, float] | None:
+    path = f"/internal/v1/attempts/{attempt_id}/heartbeat"
+    while True:
+        request_started = time.monotonic()
+        remaining = local_deadline - request_started
+        if remaining <= 0:
+            return None
+        try:
+            response = client.post(path, json={"fence": fence}, timeout=min(3.0, remaining))
+            if 400 <= response.status_code < 500:
+                return None
+            response.raise_for_status()
+            return response.json(), request_started
+        except (httpx.TransportError, httpx.HTTPStatusError):
+            time.sleep(min(0.5, max(0, local_deadline - time.monotonic())))
 
 
 def output_files(output_dir: Path, scratch_limit: int) -> dict[str, Path]:
@@ -105,9 +131,14 @@ def _container_options(assignment: dict, parameters_path: Path, output_dir: Path
     }
 
 
-def run_assignment(client: httpx.Client, docker_client: docker.DockerClient, assignment: dict, scratch_root: Path) -> dict:
+def run_assignment(
+    client: httpx.Client, docker_client: docker.DockerClient, assignment: dict, scratch_root: Path,
+    *, claim_started: float | None = None,
+) -> dict | None:
     attempt_id = assignment["attempt_id"]
     fence = assignment["fence"]
+    lease_deadline = _local_lease_deadline(time.monotonic() if claim_started is None else claim_started, assignment)
+    next_heartbeat = time.monotonic() + HEARTBEAT_SECONDS
     work_dir = None
     container = None
     try:
@@ -119,6 +150,8 @@ def run_assignment(client: httpx.Client, docker_client: docker.DockerClient, ass
         parameters_path = work_dir / "parameters.json"
         parameters_path.write_text(json.dumps(assignment["parameters"], sort_keys=True), encoding="utf-8")
         parameters_path.chmod(0o444)
+        if time.monotonic() >= lease_deadline:
+            return None
         docker_client.images.get(assignment["image_digest"])
         container = docker_client.containers.run(**_container_options(assignment, parameters_path, output_dir))
         post_with_retry(
@@ -131,6 +164,15 @@ def run_assignment(client: httpx.Client, docker_client: docker.DockerClient, ass
         scratch_limit = assignment["resource_limits"]["scratch_mib"] * 1024 * 1024
         forced_error = None
         while True:
+            now = time.monotonic()
+            if now >= lease_deadline:
+                return None
+            if now >= next_heartbeat:
+                renewed = _renew_lease(client, attempt_id, fence, lease_deadline)
+                if renewed is None:
+                    return None
+                lease_deadline = _local_lease_deadline(renewed[1], renewed[0])
+                next_heartbeat = time.monotonic() + HEARTBEAT_SECONDS
             container.reload()
             if container.status in {"exited", "dead"}:
                 break
@@ -146,6 +188,10 @@ def run_assignment(client: httpx.Client, docker_client: docker.DockerClient, ass
         if forced_error:
             container.stop(timeout=5)
             return {"fence": fence, "outcome": "FAILED", "error_code": forced_error, "exit_code": None}
+        renewed = _renew_lease(client, attempt_id, fence, lease_deadline)
+        if renewed is None:
+            return None
+        lease_deadline = _local_lease_deadline(renewed[1], renewed[0])
         container.reload()
         state = container.attrs.get("State", {})
         exit_code = state.get("ExitCode")
@@ -193,6 +239,7 @@ def main() -> int:
         try:
             while True:
                 claim_request_id = str(uuid.uuid4())
+                claim_started = time.monotonic()
                 response = post_with_retry(client, "/internal/v1/claims", {"claim_request_id": claim_request_id})
                 if response.status_code == 204:
                     if args.once:
@@ -200,7 +247,13 @@ def main() -> int:
                     time.sleep(1 + random.uniform(0, 0.2))
                     continue
                 assignment = response.json()
-                completion = run_assignment(client, docker_client, assignment, scratch_root)
+                completion = run_assignment(client, docker_client, assignment, scratch_root, claim_started=claim_started)
+                if completion is None:
+                    print(f"assignment {assignment['attempt_id']} lost its lease; container stopped", file=sys.stderr)
+                    if args.once:
+                        return 1
+                    time.sleep(1)
+                    continue
                 result = post_with_retry(client, f"/internal/v1/attempts/{assignment['attempt_id']}/complete", completion)
                 print(json.dumps({"job_id": assignment["job_id"], "status": result.json()["status"]}))
                 if args.once:

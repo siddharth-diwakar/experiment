@@ -1,4 +1,4 @@
-"""Versioned human API for the durable-submission slice."""
+"""Human and worker API for the experiment runner."""
 
 import base64
 import binascii
@@ -17,7 +17,7 @@ from sqlalchemy import create_engine, select, text, tuple_
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from .execution import authenticate_worker, claim_job, complete, started
+from .execution import authenticate_worker, claim_job, complete, heartbeat, started
 from .models import Attempt, Job, JobResult, User, WorkloadVersion
 from .service import ServiceError, submit_job
 from .settings import Settings
@@ -46,6 +46,11 @@ class StartedRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     fence: int = Field(ge=1)
     container_id: str = Field(min_length=12, max_length=64)
+
+
+class HeartbeatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    fence: int = Field(ge=1)
 
 
 class CompleteRequest(BaseModel):
@@ -101,6 +106,7 @@ def _job_data(job: Job, result: JobResult | None = None) -> dict:
         "authoritative_attempt_id": str(job.authoritative_attempt_id) if job.authoritative_attempt_id else None,
         "max_attempts": job.max_attempts,
         "result": result.validated_metrics if result else None,
+        "failure_code": job.failure_code,
         "created_at": job.created_at.isoformat(),
         "finished_at": job.finished_at.isoformat() if job.finished_at else None,
         "url": f"/v1/jobs/{job.id}",
@@ -271,6 +277,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             with session.begin():
                 worker = authenticate_worker(session, authorization)
                 response = complete(session, worker, attempt_id, body.model_dump())
+            return response
+
+    @app.post("/internal/v1/attempts/{attempt_id}/heartbeat")
+    def renew_lease(attempt_id: uuid.UUID, body: HeartbeatRequest, authorization: str | None = Header(default=None)):
+        with Session(app.state.engine, expire_on_commit=False) as session:
+            with session.begin():
+                worker = authenticate_worker(session, authorization)
+                response = heartbeat(session, worker, attempt_id, body.fence)
             return response
 
     return app
