@@ -202,3 +202,22 @@ class JobResult(Base):
             name="fk_job_results_attempt",
         ),
     )
+
+
+class Artifact(Base):
+    __tablename__ = "artifacts"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    attempt_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("attempts.id"), nullable=False)
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    storage_key: Mapped[str] = mapped_column(String(180), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[str] = mapped_column(String(20), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (
+        UniqueConstraint("attempt_id", "name", name="uq_artifact_attempt_name"),
+        CheckConstraint("size_bytes >= 0", name="ck_artifact_size_nonnegative"),
+        CheckConstraint("state IN ('STAGED','COMMITTED','EXPIRED')", name="ck_artifact_state"),
+    )

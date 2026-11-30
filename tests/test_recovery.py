@@ -11,7 +11,7 @@ from experiment_runner.models import Attempt, Job, JobEvent, Worker
 from experiment_runner.reconciler import reconcile_once
 from test_api_submissions import BODY, client_for, database_url
 from test_scheduling import _workers
-from test_worker_protocol import METRICS
+from test_worker_protocol import METRICS, stage_metrics
 
 
 def _claim(client, headers: dict[str, str]) -> dict:
@@ -112,7 +112,10 @@ def test_worker_loss_retries_and_rejects_stale_publication(database_url):
         ).status_code == 200
         completed = client.post(
             f"/internal/v1/attempts/{second['attempt_id']}/complete",
-            json={"fence": 2, "outcome": "SUCCEEDED", "metrics": METRICS, "exit_code": 0},
+            json={
+                "fence": 2, "outcome": "SUCCEEDED", "metrics": METRICS,
+                "artifacts": stage_metrics(client, second, headers[1]), "exit_code": 0,
+            },
             headers=headers[1],
         )
         assert completed.status_code == 200, completed.text

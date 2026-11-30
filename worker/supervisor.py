@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -21,6 +22,10 @@ from jsonschema import Draft202012Validator, ValidationError
 
 HEARTBEAT_SECONDS = 5
 LEASE_SAFETY_SECONDS = 5
+
+
+class ArtifactStorageFull(Exception):
+    pass
 
 
 def post_with_retry(client: httpx.Client, path: str, body: dict) -> httpx.Response:
@@ -93,6 +98,40 @@ def validate_result(assignment: dict, output_dir: Path) -> dict:
         raise ValueError("metrics parameters differ from the accepted job")
     json.dumps(metrics, allow_nan=False)
     return metrics
+
+
+def upload_artifacts(
+    client: httpx.Client, assignment: dict, output_dir: Path, lease_deadline: float
+) -> dict[str, str] | None:
+    manifest = {}
+    for name, path in sorted(output_files(output_dir, assignment["resource_limits"]["scratch_mib"] * 1024 * 1024).items()):
+        renewed = _renew_lease(client, assignment["attempt_id"], assignment["fence"], lease_deadline)
+        if renewed is None:
+            return None
+        lease_deadline = _local_lease_deadline(renewed[1], renewed[0])
+        content = path.read_bytes()
+        digest = hashlib.sha256(content).hexdigest()
+        url = f"/internal/v1/attempts/{assignment['attempt_id']}/artifacts/{name}"
+        headers = {"X-Attempt-Fence": str(assignment["fence"]), "X-Content-SHA256": digest}
+        while True:
+            remaining = lease_deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            try:
+                response = client.put(url, content=content, headers=headers, timeout=min(10.0, remaining))
+                if response.status_code == 507:
+                    raise ArtifactStorageFull
+                if 400 <= response.status_code < 500:
+                    return None
+                response.raise_for_status()
+                if response.json().get("sha256") != digest:
+                    return None
+                manifest[name] = digest
+                break
+            except (httpx.TransportError, httpx.HTTPStatusError):
+                time.sleep(min(0.5, max(0, lease_deadline - time.monotonic())))
+    renewed = _renew_lease(client, assignment["attempt_id"], assignment["fence"], lease_deadline)
+    return manifest if renewed is not None else None
 
 
 def _container_options(assignment: dict, parameters_path: Path, output_dir: Path) -> dict:
@@ -204,7 +243,13 @@ def run_assignment(
         except (ValueError, OSError, KeyError, ValidationError) as error:
             print(f"invalid workload result: {error}", file=sys.stderr)
             return {"fence": fence, "outcome": "FAILED", "error_code": "INVALID_RESULT", "exit_code": exit_code}
-        return {"fence": fence, "outcome": "SUCCEEDED", "metrics": metrics, "exit_code": 0}
+        try:
+            artifacts = upload_artifacts(client, assignment, output_dir, lease_deadline)
+        except ArtifactStorageFull:
+            return {"fence": fence, "outcome": "FAILED", "error_code": "ARTIFACT_STORAGE_FULL", "exit_code": exit_code}
+        if artifacts is None:
+            return None
+        return {"fence": fence, "outcome": "SUCCEEDED", "metrics": metrics, "artifacts": artifacts, "exit_code": 0}
     except docker.errors.ImageNotFound:
         return {"fence": fence, "outcome": "FAILED", "error_code": "IMAGE_UNAVAILABLE", "exit_code": None}
     except docker.errors.DockerException as error:

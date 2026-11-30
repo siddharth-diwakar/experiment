@@ -39,3 +39,4 @@ def test_real_container_completes_through_api(database_url):
         detail = client.get(f"/v1/jobs/{submitted.json()['id']}").json()
         assert detail["status"] == "SUCCEEDED"
         assert detail["result"] == completion["metrics"]
+        assert {artifact["name"] for artifact in detail["artifacts"]} == {"metrics.json", "values.csv"}

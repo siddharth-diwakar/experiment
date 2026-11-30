@@ -3,20 +3,24 @@
 import hashlib
 import json
 import random
+import re
 import uuid
 from datetime import timedelta
+from pathlib import Path
 
 from jsonschema import Draft202012Validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from .models import Attempt, Job, JobEvent, JobResult, Worker, WorkloadVersion, Workspace
+from .artifact_storage import file_sha256, stored_path
+from .models import Artifact, Attempt, Job, JobEvent, JobResult, Worker, WorkloadVersion, Workspace
 from .service import ServiceError
 
 
 LEASE_SECONDS = 30
 ATTEMPT_SECONDS = 180
 RETRYABLE_ERRORS = {"WORKER_LOST", "WORKER_TEMPORARY_FAILURE"}
+ARTIFACT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 
 
 def authenticate_worker(session: Session, authorization: str | None) -> Worker:
@@ -182,6 +186,92 @@ def heartbeat(session: Session, worker: Worker, attempt_id: uuid.UUID, fence: in
     }
 
 
+def _owned_artifact_attempt(session: Session, worker: Worker, attempt_id: uuid.UUID, fence: int, name: str):
+    job, attempt, now = _lock_owned_attempt(session, worker, attempt_id, fence)
+    if job.current_attempt_id != attempt.id or attempt.status != "ACTIVE" or job.status != "RUNNING":
+        raise ServiceError(409, "STALE_ATTEMPT", "Attempt does not own this assignment")
+    if attempt.lease_expires_at <= now or attempt.attempt_deadline_at <= now:
+        raise ServiceError(409, "LEASE_EXPIRED", "Attempt lease has expired")
+    if attempt.phase not in {"EXECUTING", "PUBLISHING"}:
+        raise ServiceError(409, "INVALID_TRANSITION", "Attempt has not started")
+    if not ARTIFACT_NAME.fullmatch(name) or name not in job.workload_version.artifacts["allowed"]:
+        raise ServiceError(422, "ARTIFACT_NOT_ALLOWED", "Artifact name is not allowed")
+    return job, attempt
+
+
+def artifact_upload_limit(session: Session, worker: Worker, attempt_id: uuid.UUID, fence: int, name: str) -> int:
+    job, _ = _owned_artifact_attempt(session, worker, attempt_id, fence, name)
+    limit = job.resolved_limits["upload_mib"] * 1024 * 1024
+    if name == "metrics.json":
+        limit = min(limit, job.resolved_limits["metrics_kib"] * 1024)
+    return limit
+
+
+def stage_artifact(
+    session: Session, worker: Worker, attempt_id: uuid.UUID, fence: int,
+    name: str, key: str, size_bytes: int, sha256: str,
+) -> dict:
+    job, attempt = _owned_artifact_attempt(session, worker, attempt_id, fence, name)
+    existing = session.scalar(select(Artifact).where(Artifact.attempt_id == attempt.id, Artifact.name == name))
+    if existing:
+        if existing.sha256 == sha256 and existing.size_bytes == size_bytes and existing.storage_key == key:
+            return {"name": name, "sha256": sha256, "size_bytes": size_bytes, "state": existing.state}
+        raise ServiceError(409, "ARTIFACT_CONFLICT", "Artifact name already has different content")
+    used = session.scalar(select(func.coalesce(func.sum(Artifact.size_bytes), 0)).where(Artifact.attempt_id == attempt.id))
+    if used + size_bytes > job.resolved_limits["upload_mib"] * 1024 * 1024:
+        raise ServiceError(413, "UPLOAD_LIMIT_EXCEEDED", "Attempt artifacts exceed the upload limit")
+    artifact = Artifact(
+        attempt_id=attempt.id, name=name, storage_key=key, size_bytes=size_bytes, sha256=sha256, state="STAGED"
+    )
+    session.add(artifact)
+    attempt.phase = "PUBLISHING"
+    session.add(JobEvent(
+        job_id=job.id, attempt_id=attempt.id, event_type="ARTIFACT_STAGED",
+        safe_details={"name": name, "size_bytes": size_bytes, "sha256": sha256},
+    ))
+    session.flush()
+    return {"name": name, "sha256": sha256, "size_bytes": size_bytes, "state": artifact.state}
+
+
+def _reject_json_constant(value: str):
+    raise ValueError(f"invalid JSON constant: {value}")
+
+
+def _verify_manifest(session: Session, job: Job, attempt: Attempt, body: dict, artifact_root: Path) -> None:
+    manifest = body.get("artifacts")
+    if not isinstance(manifest, dict):
+        raise ServiceError(422, "INVALID_RESULT", "Successful completion requires an artifact manifest")
+    required = set(job.workload_version.artifacts["required"])
+    allowed = set(job.workload_version.artifacts["allowed"])
+    if not required.issubset(manifest) or not set(manifest).issubset(allowed):
+        raise ServiceError(422, "INVALID_RESULT", "Artifact manifest does not match the workload contract")
+    staged = {
+        artifact.name: artifact for artifact in session.scalars(
+            select(Artifact).where(Artifact.attempt_id == attempt.id, Artifact.name.in_(manifest))
+        )
+    }
+    if set(staged) != set(manifest):
+        raise ServiceError(422, "INCOMPLETE_ARTIFACTS", "Artifact manifest contains files that were not staged")
+    for name, digest in manifest.items():
+        artifact = staged[name]
+        if artifact.state != "STAGED" or artifact.sha256 != digest:
+            raise ServiceError(409, "ARTIFACT_CONFLICT", "Artifact manifest differs from staged files")
+        try:
+            path = stored_path(artifact_root, artifact.storage_key)
+            if path.stat().st_size != artifact.size_bytes or file_sha256(path) != digest:
+                raise ServiceError(409, "ARTIFACT_CORRUPT", "Staged artifact does not match its checksum")
+        except (OSError, ValueError) as error:
+            raise ServiceError(409, "ARTIFACT_MISSING", "Staged artifact is unavailable") from error
+        if name == "metrics.json":
+            try:
+                stored_metrics = json.loads(path.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+            except (OSError, ValueError, UnicodeError) as error:
+                raise ServiceError(422, "INVALID_RESULT", "Staged metrics are not valid JSON") from error
+            if stored_metrics != body["metrics"]:
+                raise ServiceError(422, "INVALID_RESULT", "Staged metrics differ from completion metrics")
+        artifact.state = "COMMITTED"
+
+
 def _finish_failed_attempt(session: Session, job: Job, attempt: Attempt, now, error_code: str, *, lost: bool) -> None:
     attempt.status = "LOST" if lost else "FAILED"
     attempt.error_code = error_code
@@ -214,13 +304,16 @@ def _finish_failed_attempt(session: Session, job: Job, attempt: Attempt, now, er
         ))
 
 
-def complete(session: Session, worker: Worker, attempt_id: uuid.UUID, body: dict) -> dict:
+def complete(session: Session, worker: Worker, attempt_id: uuid.UUID, body: dict, artifact_root: Path) -> dict:
     job, attempt, now = _lock_owned_attempt(session, worker, attempt_id, body["fence"])
+    manifest_data = {
+        "outcome": body["outcome"], "metrics": body.get("metrics"),
+        "error_code": body.get("error_code"), "exit_code": body.get("exit_code"),
+    }
+    if body.get("artifacts") is not None:
+        manifest_data["artifacts"] = body["artifacts"]
     try:
-        manifest = json.dumps(
-            {"outcome": body["outcome"], "metrics": body.get("metrics"), "error_code": body.get("error_code"), "exit_code": body.get("exit_code")},
-            sort_keys=True, separators=(",", ":"), allow_nan=False,
-        )
+        manifest = json.dumps(manifest_data, sort_keys=True, separators=(",", ":"), allow_nan=False)
     except (TypeError, ValueError) as error:
         raise ServiceError(422, "INVALID_RESULT", "Completion must contain finite JSON values") from error
     manifest_hash = hashlib.sha256(manifest.encode()).hexdigest()
@@ -232,7 +325,7 @@ def complete(session: Session, worker: Worker, attempt_id: uuid.UUID, body: dict
         raise ServiceError(409, "STALE_ATTEMPT", "Attempt does not own this assignment")
     if attempt.lease_expires_at <= now or attempt.attempt_deadline_at <= now:
         raise ServiceError(409, "LEASE_EXPIRED", "Attempt lease has expired")
-    if body["outcome"] == "SUCCEEDED" and attempt.phase != "EXECUTING":
+    if body["outcome"] == "SUCCEEDED" and attempt.phase not in {"EXECUTING", "PUBLISHING"}:
         raise ServiceError(409, "INVALID_TRANSITION", "Attempt has not started")
 
     if body["outcome"] == "SUCCEEDED":
@@ -242,6 +335,7 @@ def complete(session: Session, worker: Worker, attempt_id: uuid.UUID, body: dict
         errors = list(Draft202012Validator(job.workload_version.result_schema).iter_errors(metrics))
         if errors or metrics.get("parameters") != job.resolved_parameters:
             raise ServiceError(422, "INVALID_RESULT", "Metrics do not match the approved result contract")
+        _verify_manifest(session, job, attempt, body, artifact_root)
         attempt.phase = "PUBLISHING"
         attempt.status = "SUCCEEDED"
         job.status = "SUCCEEDED"
@@ -250,7 +344,7 @@ def complete(session: Session, worker: Worker, attempt_id: uuid.UUID, body: dict
         session.add(JobResult(job_id=job.id, attempt_id=attempt.id, validated_metrics=metrics, manifest_hash=manifest_hash))
         session.add(JobEvent(job_id=job.id, attempt_id=attempt.id, event_type="RESULT_COMMITTED", safe_details={}))
     else:
-        if not body.get("error_code") or body.get("metrics") is not None:
+        if not body.get("error_code") or body.get("metrics") is not None or body.get("artifacts") is not None:
             raise ServiceError(422, "INVALID_FAILURE", "Failed completion requires an error code")
         _finish_failed_attempt(session, job, attempt, now, body["error_code"], lost=False)
     attempt.exit_code = body.get("exit_code")

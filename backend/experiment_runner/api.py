@@ -2,11 +2,17 @@
 
 import base64
 import binascii
+import errno
+import hashlib
 import ipaddress
 import json
+import os
+import re
+import tempfile
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
+from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, Header, Query, Request, Response
@@ -17,8 +23,9 @@ from sqlalchemy import create_engine, select, text, tuple_
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from .execution import authenticate_worker, claim_job, complete, heartbeat, started
-from .models import Attempt, Job, JobResult, User, WorkloadVersion
+from .artifact_storage import publish_file
+from .execution import artifact_upload_limit, authenticate_worker, claim_job, complete, heartbeat, stage_artifact, started
+from .models import Artifact, Attempt, Job, JobResult, User, WorkloadVersion
 from .service import ServiceError, submit_job
 from .settings import Settings
 
@@ -58,6 +65,7 @@ class CompleteRequest(BaseModel):
     fence: int = Field(ge=1)
     outcome: Literal["SUCCEEDED", "FAILED"]
     metrics: dict | None = None
+    artifacts: dict[str, str] | None = None
     error_code: str | None = Field(default=None, max_length=50)
     exit_code: int | None = None
 
@@ -209,7 +217,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             job = session.scalar(select(Job).where(Job.id == job_id, Job.workspace_id == actor.workspace_id))
             if job is None:
                 raise ServiceError(404, "JOB_NOT_FOUND", "Job not found")
-            return _job_data(job, session.get(JobResult, job.id))
+            data = _job_data(job, session.get(JobResult, job.id))
+            artifacts = []
+            if job.authoritative_attempt_id:
+                artifacts = session.scalars(
+                    select(Artifact).where(
+                        Artifact.attempt_id == job.authoritative_attempt_id,
+                        Artifact.state == "COMMITTED",
+                    ).order_by(Artifact.name)
+                ).all()
+            data["artifacts"] = [
+                {"name": artifact.name, "size_bytes": artifact.size_bytes, "sha256": artifact.sha256}
+                for artifact in artifacts
+            ]
+            return data
 
     @app.get("/v1/jobs/{job_id}/attempts")
     def get_attempts(request: Request, job_id: uuid.UUID):
@@ -276,8 +297,60 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with Session(app.state.engine, expire_on_commit=False) as session:
             with session.begin():
                 worker = authenticate_worker(session, authorization)
-                response = complete(session, worker, attempt_id, body.model_dump())
+                response = complete(session, worker, attempt_id, body.model_dump(), app.state.settings.artifact_root)
             return response
+
+    @app.put("/internal/v1/attempts/{attempt_id}/artifacts/{name}")
+    async def upload_artifact(
+        request: Request, attempt_id: uuid.UUID, name: str,
+        x_attempt_fence: int = Header(alias="X-Attempt-Fence"),
+        x_content_sha256: str = Header(alias="X-Content-SHA256"),
+        authorization: str | None = Header(default=None),
+    ):
+        if x_attempt_fence < 1 or not re.fullmatch(r"[0-9a-f]{64}", x_content_sha256):
+            raise ServiceError(422, "INVALID_ARTIFACT", "Artifact fence or checksum is invalid")
+        with Session(app.state.engine, expire_on_commit=False) as session:
+            with session.begin():
+                worker = authenticate_worker(session, authorization)
+                max_bytes = artifact_upload_limit(session, worker, attempt_id, x_attempt_fence, name)
+
+        root = Path(app.state.settings.artifact_root)
+        temporary_path = None
+        try:
+            root.mkdir(parents=True, exist_ok=True)
+            digest = hashlib.sha256()
+            size_bytes = 0
+            with tempfile.NamedTemporaryFile(dir=root, prefix=".upload-", delete=False) as temporary:
+                temporary_path = Path(temporary.name)
+                async for chunk in request.stream():
+                    size_bytes += len(chunk)
+                    if size_bytes > max_bytes:
+                        raise ServiceError(413, "UPLOAD_LIMIT_EXCEEDED", "Artifact exceeds its upload limit")
+                    digest.update(chunk)
+                    temporary.write(chunk)
+                temporary.flush()
+                os.fsync(temporary.fileno())
+            if digest.hexdigest() != x_content_sha256:
+                raise ServiceError(422, "CHECKSUM_MISMATCH", "Artifact checksum does not match uploaded bytes")
+            key = publish_file(root, temporary_path, attempt_id, x_content_sha256)
+            temporary_path = None
+            with Session(app.state.engine, expire_on_commit=False) as session:
+                with session.begin():
+                    worker = authenticate_worker(session, authorization)
+                    staged = stage_artifact(
+                        session, worker, attempt_id, x_attempt_fence, name, key, size_bytes, x_content_sha256
+                    )
+            return staged
+        except OSError as error:
+            status = 507 if error.errno == errno.ENOSPC else 503
+            code = "ARTIFACT_STORAGE_FULL" if status == 507 else "ARTIFACT_STORAGE_UNAVAILABLE"
+            raise ServiceError(status, code, "Artifact storage is unavailable") from error
+        finally:
+            if temporary_path is not None:
+                try:
+                    temporary_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     @app.post("/internal/v1/attempts/{attempt_id}/heartbeat")
     def renew_lease(attempt_id: uuid.UUID, body: HeartbeatRequest, authorization: str | None = Header(default=None)):

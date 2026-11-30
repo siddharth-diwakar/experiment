@@ -4,7 +4,7 @@ Experiment Runner is a private platform for submitting approved Python experimen
 
 ## Current state
 
-Part 1 provides the approved `numeric_experiment` v1 workload and its versioned input and result schemas. Part 2 adds PostgreSQL migrations, immutable workload registration, validated and idempotent submissions, and job reads. Part 3 adds worker credentials, attempt records, a host-side Docker supervisor, and validated metrics publication. Part 4 verifies concurrent claims, workspace capacity, worker compatibility, and claim retries against PostgreSQL. Part 5 adds renewable leases, a reconciler, bounded retries, and stale-attempt rejection. The API is currently for loopback development; pilot authentication comes later.
+Part 1 provides the approved `numeric_experiment` v1 workload and its versioned input and result schemas. Part 2 adds PostgreSQL migrations, immutable workload registration, validated and idempotent submissions, and job reads. Part 3 adds worker credentials, attempt records, and a host-side Docker supervisor. Part 4 verifies concurrent claims, workspace capacity, worker compatibility, and claim retries against PostgreSQL. Part 5 adds renewable leases, a reconciler, bounded retries, and stale-attempt rejection. Part 6 adds attempt-scoped artifact uploads and atomic result publication. The API is currently for loopback development; pilot authentication comes later.
 
 ## Run the reference workload locally
 
@@ -86,9 +86,11 @@ export EXPERIMENT_RUNNER_WORKER_TOKEN='paste-the-credential-shown-once'
 
 The response includes a stable job ID. Repeat the same request and key to retrieve it again. `GET /v1/jobs/{id}` returns its status and, after success, validated metrics. `GET /v1/jobs/{id}/attempts` shows the assignment. Demo access uses one fixed identity and rejects non-loopback clients; it is disabled unless `EXPERIMENT_RUNNER_DEMO_MODE=true`.
 
+The worker uploads `metrics.json` and any optional allowlisted output through the API. The API stores staged files under `EXPERIMENT_RUNNER_ARTIFACT_ROOT` (default `run-output/artifacts`), validates their checksums and limits, and commits their metadata with the result. Keep this directory on persistent storage in a deployment. `GET /v1/jobs/{id}` returns validated metrics and committed artifact metadata. Artifact downloads and retention handling follow in Part 8.
+
 Each worker has one active assignment at a time. Claims obey the workspace's active lease limit, skip workload versions the worker does not support or that an operator has disabled, and replay the same assignment when a worker retries its claim request ID after losing a response. A successful empty claim returns 204 so the worker can poll again with a new request ID.
 
-Workers renew a 30-second lease every five seconds until the 180-second attempt deadline. The supervisor stops its container if renewal is denied or its local lease budget runs out. The reconciler marks expired or revoked assignments lost, schedules a replacement while the three-attempt budget remains, and records `ATTEMPTS_EXHAUSTED` on the job after the final loss. Temporary worker failures use a short increasing delay; workload failures remain terminal. Cancellation, logs, and downloadable artifacts follow in later parts. The worker checks the optional `values.csv` file against output type and size limits, while only metrics are published today.
+Workers renew a 30-second lease every five seconds until the 180-second attempt deadline. The supervisor stops its container if renewal is denied or its local lease budget runs out. The reconciler marks expired or revoked assignments lost, schedules a replacement while the three-attempt budget remains, and records `ATTEMPTS_EXHAUSTED` on the job after the final loss. Temporary worker failures use a short increasing delay; workload failures remain terminal. Cancellation and logs follow in later parts.
 
 For PostgreSQL integration tests, create a disposable database named `experiment_test`, set `EXPERIMENT_RUNNER_TEST_DATABASE_URL` to its connection URL, and run `.venv/bin/python -m pytest`. The integration fixture truncates that database between tests. Set `EXPERIMENT_RUNNER_TEST_IMAGE_DIGEST` to the built image ID and ensure the Docker SDK can reach the daemon to include the real-container test. With the Compose database, the setup is:
 

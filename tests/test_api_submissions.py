@@ -41,7 +41,7 @@ def database_url(monkeypatch):
     engine = create_engine(url)
     with engine.begin() as connection:
         connection.execute(text(
-            "TRUNCATE job_results, attempts, workers, job_events, submission_keys, jobs, "
+            "TRUNCATE artifacts, job_results, attempts, workers, job_events, submission_keys, jobs, "
             "workload_versions, users, workspaces RESTART IDENTITY CASCADE"
         ))
     with Session(engine) as session, session.begin():
@@ -54,8 +54,11 @@ def database_url(monkeypatch):
     return url
 
 
-def client_for(url: str) -> TestClient:
-    return TestClient(create_app(Settings(database_url=url, demo_mode=True)), client=("127.0.0.1", 50000))
+def client_for(url: str, *, artifact_root: Path = Path("run-output/artifacts")) -> TestClient:
+    return TestClient(
+        create_app(Settings(database_url=url, demo_mode=True, artifact_root=artifact_root)),
+        client=("127.0.0.1", 50000),
+    )
 
 
 def test_submission_survives_app_restart_and_replays(database_url):

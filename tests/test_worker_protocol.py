@@ -1,5 +1,7 @@
 """Worker claim and completion checks against real PostgreSQL."""
 
+import hashlib
+import json
 import uuid
 from datetime import datetime, timedelta, timezone
 
@@ -25,6 +27,18 @@ def worker_headers(database_url):
     return {"Authorization": f"Bearer {token}"}
 
 
+def stage_metrics(client, assignment, headers, metrics=METRICS):
+    content = json.dumps(metrics, sort_keys=True, separators=(",", ":")).encode()
+    digest = hashlib.sha256(content).hexdigest()
+    staged = client.put(
+        f"/internal/v1/attempts/{assignment['attempt_id']}/artifacts/metrics.json",
+        content=content,
+        headers={**headers, "X-Attempt-Fence": str(assignment["fence"]), "X-Content-SHA256": digest},
+    )
+    assert staged.status_code == 200, staged.text
+    return {"metrics.json": digest}
+
+
 def test_claim_start_and_publish_one_result(database_url):
     headers = worker_headers(database_url)
     with client_for(database_url) as client:
@@ -46,7 +60,10 @@ def test_claim_start_and_publish_one_result(database_url):
             json={"fence": 1, "container_id": "a" * 64}, headers=headers,
         )
         assert started.status_code == 200
-        completion = {"fence": 1, "outcome": "SUCCEEDED", "metrics": METRICS, "exit_code": 0}
+        completion = {
+            "fence": 1, "outcome": "SUCCEEDED", "metrics": METRICS,
+            "artifacts": stage_metrics(client, assignment, headers), "exit_code": 0,
+        }
         published = client.post(f"/internal/v1/attempts/{attempt_id}/complete", json=completion, headers=headers)
         assert published.status_code == 200, published.text
         assert published.json()["status"] == "SUCCEEDED"
