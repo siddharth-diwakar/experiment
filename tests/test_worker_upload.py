@@ -10,19 +10,20 @@ import pytest
 
 from test_api_submissions import BODY, DEFINITION
 from test_worker_protocol import METRICS
-from worker.supervisor import ArtifactStorageFull, upload_artifacts
+from worker.supervisor import ArtifactStorageFull, CancellationRequested, upload_artifacts
 
 
 class UploadClient:
-    def __init__(self, *, storage_full=False, lose_first_response=False):
+    def __init__(self, *, storage_full=False, lose_first_response=False, cancel_requested=False):
         self.storage_full = storage_full
         self.lose_first_response = lose_first_response
+        self.cancel_requested = cancel_requested
         self.uploads = []
 
     def post(self, path, *, json, timeout):
         assert path.endswith("/heartbeat")
         return httpx.Response(
-            200, json={"lease_remaining_seconds": 30},
+            200, json={"lease_remaining_seconds": 30, "cancel_requested": self.cancel_requested},
             request=httpx.Request("POST", f"http://test{path}"),
         )
 
@@ -67,3 +68,11 @@ def test_storage_full_is_reported_as_explicit_failure(tmp_path):
     (tmp_path / "metrics.json").write_text("{}", encoding="utf-8")
     with pytest.raises(ArtifactStorageFull):
         upload_artifacts(UploadClient(storage_full=True), _assignment(), tmp_path, time.monotonic() + 25)
+
+
+def test_cancel_before_upload_sends_no_artifact(tmp_path):
+    (tmp_path / "metrics.json").write_text("{}", encoding="utf-8")
+    client = UploadClient(cancel_requested=True)
+    with pytest.raises(CancellationRequested):
+        upload_artifacts(client, _assignment(), tmp_path, time.monotonic() + 25)
+    assert client.uploads == []

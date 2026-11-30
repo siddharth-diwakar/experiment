@@ -92,6 +92,7 @@ class Job(Base):
     max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
     ready_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     cancellation_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    cancellation_deadline_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     authoritative_attempt_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     failure_code: Mapped[str | None] = mapped_column(String(50))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())

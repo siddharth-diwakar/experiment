@@ -171,19 +171,56 @@ def started(session: Session, worker: Worker, attempt_id: uuid.UUID, fence: int,
 
 def heartbeat(session: Session, worker: Worker, attempt_id: uuid.UUID, fence: int) -> dict:
     job, attempt, now = _lock_owned_attempt(session, worker, attempt_id, fence)
-    if job.current_attempt_id != attempt.id or attempt.status != "ACTIVE" or job.status != "RUNNING":
+    if job.current_attempt_id != attempt.id or attempt.status != "ACTIVE" or job.status not in {"RUNNING", "CANCEL_REQUESTED"}:
         raise ServiceError(409, "STALE_ATTEMPT", "Attempt does not own this assignment")
     if attempt.lease_expires_at <= now or attempt.attempt_deadline_at <= now:
         raise ServiceError(409, "LEASE_EXPIRED", "Attempt lease has expired")
-    attempt.lease_expires_at = min(now + timedelta(seconds=LEASE_SECONDS), attempt.attempt_deadline_at)
+    deadline = job.cancellation_deadline_at if job.status == "CANCEL_REQUESTED" else None
+    attempt.lease_expires_at = min(
+        now + timedelta(seconds=LEASE_SECONDS), attempt.attempt_deadline_at,
+        deadline or attempt.attempt_deadline_at,
+    )
     worker.last_seen_at = now
     session.add(JobEvent(job_id=job.id, attempt_id=attempt.id, event_type="HEARTBEAT", safe_details={}))
     return {
         "status": job.status,
+        "cancel_requested": job.status == "CANCEL_REQUESTED",
         "lease_expires_at": attempt.lease_expires_at.isoformat(),
         "lease_remaining_seconds": (attempt.lease_expires_at - now).total_seconds(),
         "attempt_deadline_at": attempt.attempt_deadline_at.isoformat(),
     }
+
+
+def finish_cancellation(session: Session, job: Job, attempt: Attempt, now, *, cleanup_confirmed: bool) -> None:
+    attempt.status = "CANCELLED"
+    attempt.error_code = "USER_CANCELLED"
+    attempt.cleanup_confirmed = cleanup_confirmed
+    attempt.finished_at = now
+    job.status = "CANCELLED"
+    job.current_attempt_id = None
+    job.finished_at = now
+    session.add(JobEvent(
+        job_id=job.id, attempt_id=attempt.id, event_type="CANCELLED",
+        safe_details={"cleanup_confirmed": cleanup_confirmed},
+    ))
+
+
+def acknowledge_cancelled(session: Session, worker: Worker, attempt_id: uuid.UUID, fence: int, cleanup_confirmed: bool) -> dict:
+    job, attempt, now = _lock_owned_attempt(session, worker, attempt_id, fence)
+    if job.status == "CANCELLED" and attempt.status == "CANCELLED":
+        if cleanup_confirmed and not attempt.cleanup_confirmed:
+            attempt.cleanup_confirmed = True
+            session.add(JobEvent(
+                job_id=job.id, attempt_id=attempt.id, event_type="CLEANUP_CONFIRMED", safe_details={},
+            ))
+        return {"status": job.status, "job_id": str(job.id), "cleanup_confirmed": attempt.cleanup_confirmed}
+    if job.current_attempt_id != attempt.id or job.status != "CANCEL_REQUESTED" or attempt.status != "ACTIVE":
+        raise ServiceError(409, "STALE_ATTEMPT", "Attempt does not own this cancellation")
+    if attempt.lease_expires_at <= now or attempt.attempt_deadline_at <= now:
+        raise ServiceError(409, "LEASE_EXPIRED", "Attempt lease has expired")
+    finish_cancellation(session, job, attempt, now, cleanup_confirmed=cleanup_confirmed)
+    session.flush()
+    return {"status": job.status, "job_id": str(job.id), "cleanup_confirmed": attempt.cleanup_confirmed}
 
 
 def _owned_artifact_attempt(session: Session, worker: Worker, attempt_id: uuid.UUID, fence: int, name: str):
@@ -282,11 +319,7 @@ def _finish_failed_attempt(session: Session, job: Job, attempt: Attempt, now, er
         event_type="LEASE_LOST" if lost else "ATTEMPT_FAILED",
         safe_details={"error_code": error_code},
     ))
-    if job.status == "CANCEL_REQUESTED":
-        job.status = "CANCELLED"
-        job.finished_at = now
-        session.add(JobEvent(job_id=job.id, attempt_id=attempt.id, event_type="CANCELLED", safe_details={}))
-    elif error_code in RETRYABLE_ERRORS and job.attempt_count < job.max_attempts:
+    if error_code in RETRYABLE_ERRORS and job.attempt_count < job.max_attempts:
         delay = (0 if lost else 2 ** job.attempt_count) + random.uniform(0, 2)
         job.status = "RETRY_WAIT"
         job.ready_at = now + timedelta(seconds=delay)

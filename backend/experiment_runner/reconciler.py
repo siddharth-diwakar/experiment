@@ -4,12 +4,12 @@ import argparse
 import time
 import uuid
 
-from sqlalchemy import create_engine, func, or_, select
+from sqlalchemy import and_, create_engine, func, or_, select
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from .execution import _finish_failed_attempt
+from .execution import _finish_failed_attempt, finish_cancellation
 from .models import Attempt, Job, Worker, Workspace
 from .settings import Settings
 
@@ -29,11 +29,14 @@ def _reconcile_attempt(engine: Engine, attempt_id: uuid.UUID) -> bool:
         )
         worker = session.get(Worker, attempt.worker_id)
         now = session.scalar(select(func.clock_timestamp()))
-        if (
-            attempt.status != "ACTIVE" or job.current_attempt_id != attempt.id
-            or job.status not in {"RUNNING", "CANCEL_REQUESTED"}
-            or (worker.enabled and attempt.lease_expires_at > now and attempt.attempt_deadline_at > now)
-        ):
+        if attempt.status != "ACTIVE" or job.current_attempt_id != attempt.id or job.status not in {"RUNNING", "CANCEL_REQUESTED"}:
+            return False
+        lease_lost = not worker.enabled or attempt.lease_expires_at <= now or attempt.attempt_deadline_at <= now
+        cancel_expired = job.cancellation_deadline_at is not None and job.cancellation_deadline_at <= now
+        if job.status == "CANCEL_REQUESTED" and (lease_lost or cancel_expired):
+            finish_cancellation(session, job, attempt, now, cleanup_confirmed=False)
+            return True
+        if not lease_lost:
             return False
         _finish_failed_attempt(session, job, attempt, now, "WORKER_LOST", lost=True)
         return True
@@ -45,12 +48,14 @@ def reconcile_once(engine: Engine, *, batch_size: int = 100) -> int:
         attempt_ids = session.scalars(
             select(Attempt.id)
             .join(Worker, Attempt.worker_id == Worker.id)
+            .join(Job, Attempt.job_id == Job.id)
             .where(
                 Attempt.status == "ACTIVE",
                 or_(
                     Attempt.lease_expires_at <= func.clock_timestamp(),
                     Attempt.attempt_deadline_at <= func.clock_timestamp(),
                     Worker.enabled.is_(False),
+                    and_(Job.status == "CANCEL_REQUESTED", Job.cancellation_deadline_at <= func.clock_timestamp()),
                 ),
             )
             .order_by(Attempt.lease_expires_at, Attempt.id)

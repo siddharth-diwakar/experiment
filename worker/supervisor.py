@@ -28,6 +28,10 @@ class ArtifactStorageFull(Exception):
     pass
 
 
+class CancellationRequested(Exception):
+    pass
+
+
 def post_with_retry(client: httpx.Client, path: str, body: dict) -> httpx.Response:
     """Retry an uncertain response with the same request body."""
     for attempt in range(3):
@@ -108,6 +112,8 @@ def upload_artifacts(
         renewed = _renew_lease(client, assignment["attempt_id"], assignment["fence"], lease_deadline)
         if renewed is None:
             return None
+        if renewed[0].get("cancel_requested"):
+            raise CancellationRequested
         lease_deadline = _local_lease_deadline(renewed[1], renewed[0])
         content = path.read_bytes()
         digest = hashlib.sha256(content).hexdigest()
@@ -131,6 +137,8 @@ def upload_artifacts(
             except (httpx.TransportError, httpx.HTTPStatusError):
                 time.sleep(min(0.5, max(0, lease_deadline - time.monotonic())))
     renewed = _renew_lease(client, assignment["attempt_id"], assignment["fence"], lease_deadline)
+    if renewed is not None and renewed[0].get("cancel_requested"):
+        raise CancellationRequested
     return manifest if renewed is not None else None
 
 
@@ -180,6 +188,22 @@ def run_assignment(
     next_heartbeat = time.monotonic() + HEARTBEAT_SECONDS
     work_dir = None
     container = None
+
+    def stop_for_cancellation() -> dict:
+        nonlocal container
+        cleanup_confirmed = False
+        if container is not None:
+            try:
+                container.reload()
+                if container.status not in {"exited", "dead"}:
+                    container.stop(timeout=5)
+                container.remove(force=True)
+                container = None
+                cleanup_confirmed = True
+            except docker.errors.DockerException:
+                pass
+        return {"cancelled": True, "fence": fence, "cleanup_confirmed": cleanup_confirmed}
+
     try:
         work_dir = Path(tempfile.mkdtemp(prefix=f"attempt-{attempt_id}-", dir=scratch_root))
         work_dir.chmod(0o755)
@@ -210,6 +234,8 @@ def run_assignment(
                 renewed = _renew_lease(client, attempt_id, fence, lease_deadline)
                 if renewed is None:
                     return None
+                if renewed[0].get("cancel_requested"):
+                    return stop_for_cancellation()
                 lease_deadline = _local_lease_deadline(renewed[1], renewed[0])
                 next_heartbeat = time.monotonic() + HEARTBEAT_SECONDS
             container.reload()
@@ -230,6 +256,8 @@ def run_assignment(
         renewed = _renew_lease(client, attempt_id, fence, lease_deadline)
         if renewed is None:
             return None
+        if renewed[0].get("cancel_requested"):
+            return stop_for_cancellation()
         lease_deadline = _local_lease_deadline(renewed[1], renewed[0])
         container.reload()
         state = container.attrs.get("State", {})
@@ -245,6 +273,8 @@ def run_assignment(
             return {"fence": fence, "outcome": "FAILED", "error_code": "INVALID_RESULT", "exit_code": exit_code}
         try:
             artifacts = upload_artifacts(client, assignment, output_dir, lease_deadline)
+        except CancellationRequested:
+            return stop_for_cancellation()
         except ArtifactStorageFull:
             return {"fence": fence, "outcome": "FAILED", "error_code": "ARTIFACT_STORAGE_FULL", "exit_code": exit_code}
         if artifacts is None:
@@ -299,7 +329,13 @@ def main() -> int:
                         return 1
                     time.sleep(1)
                     continue
-                result = post_with_retry(client, f"/internal/v1/attempts/{assignment['attempt_id']}/complete", completion)
+                if completion.get("cancelled"):
+                    path = f"/internal/v1/attempts/{assignment['attempt_id']}/cancelled"
+                    body = {"fence": completion["fence"], "cleanup_confirmed": completion["cleanup_confirmed"]}
+                else:
+                    path = f"/internal/v1/attempts/{assignment['attempt_id']}/complete"
+                    body = completion
+                result = post_with_retry(client, path, body)
                 print(json.dumps({"job_id": assignment["job_id"], "status": result.json()["status"]}))
                 if args.once:
                     return 0

@@ -15,6 +15,7 @@ class FakeContainer:
 
     def __init__(self):
         self.removed = False
+        self.stopped = False
 
     def reload(self):
         pass
@@ -22,6 +23,11 @@ class FakeContainer:
     def remove(self, *, force):
         assert force
         self.removed = True
+
+    def stop(self, *, timeout):
+        assert timeout == 5
+        self.stopped = True
+        self.status = "exited"
 
 
 class FakeDocker:
@@ -47,6 +53,13 @@ class RejectingHeartbeatClient:
         self.paths.append(path)
         status = 409 if path.endswith("/heartbeat") else 200
         return httpx.Response(status, json={}, request=httpx.Request("POST", f"http://test{path}"))
+
+
+class CancellationHeartbeatClient(RejectingHeartbeatClient):
+    def post(self, path, *, json, timeout=None):
+        self.paths.append(path)
+        body = {"cancel_requested": True, "lease_remaining_seconds": 15} if path.endswith("/heartbeat") else {}
+        return httpx.Response(200, json=body, request=httpx.Request("POST", f"http://test{path}"))
 
 
 def _assignment():
@@ -86,3 +99,15 @@ def test_expired_local_budget_prevents_container_start(tmp_path):
     assert completion is None
     assert docker_client.run_count == 0
     assert client.paths == []
+
+
+def test_cancellation_heartbeat_stops_container_before_ack(monkeypatch, tmp_path):
+    monkeypatch.setattr(supervisor, "HEARTBEAT_SECONDS", 0)
+    client = CancellationHeartbeatClient()
+    docker_client = FakeDocker()
+
+    completion = supervisor.run_assignment(client, docker_client, _assignment(), tmp_path)
+
+    assert completion == {"cancelled": True, "fence": 1, "cleanup_confirmed": True}
+    assert docker_client.container.stopped
+    assert docker_client.container.removed

@@ -24,7 +24,11 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from .artifact_storage import publish_file
-from .execution import artifact_upload_limit, authenticate_worker, claim_job, complete, heartbeat, stage_artifact, started
+from .execution import (
+    acknowledge_cancelled, artifact_upload_limit, authenticate_worker, claim_job,
+    complete, heartbeat, stage_artifact, started,
+)
+from .job_controls import can_control, cancel_job, retry_job
 from .models import Artifact, Attempt, Job, JobResult, User, WorkloadVersion
 from .service import ServiceError, submit_job
 from .settings import Settings
@@ -58,6 +62,12 @@ class StartedRequest(BaseModel):
 class HeartbeatRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     fence: int = Field(ge=1)
+
+
+class CancelledRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    fence: int = Field(ge=1)
+    cleanup_confirmed: bool
 
 
 class CompleteRequest(BaseModel):
@@ -115,6 +125,9 @@ def _job_data(job: Job, result: JobResult | None = None) -> dict:
         "max_attempts": job.max_attempts,
         "result": result.validated_metrics if result else None,
         "failure_code": job.failure_code,
+        "parent_job_id": str(job.parent_job_id) if job.parent_job_id else None,
+        "cancellation_requested_at": job.cancellation_requested_at.isoformat() if job.cancellation_requested_at else None,
+        "cancellation_deadline_at": job.cancellation_deadline_at.isoformat() if job.cancellation_deadline_at else None,
         "created_at": job.created_at.isoformat(),
         "finished_at": job.finished_at.isoformat() if job.finished_at else None,
         "url": f"/v1/jobs/{job.id}",
@@ -230,7 +243,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 {"name": artifact.name, "size_bytes": artifact.size_bytes, "sha256": artifact.sha256}
                 for artifact in artifacts
             ]
+            actions = ["clone"]
+            if can_control(actor, job):
+                if job.status in {"QUEUED", "RETRY_WAIT", "RUNNING", "CANCEL_REQUESTED"}:
+                    actions.append("cancel")
+                if job.status in {"FAILED", "CANCELLED"}:
+                    actions.append("retry")
+            data["actions"] = actions
             return data
+
+    @app.post("/v1/jobs/{job_id}/cancel")
+    def cancel(request: Request, job_id: uuid.UUID):
+        with Session(app.state.engine, expire_on_commit=False) as session:
+            with session.begin():
+                actor = _actor(request, session)
+                job = cancel_job(session, actor, job_id)
+                data = _job_data(job, session.get(JobResult, job.id))
+            return data
+
+    @app.post("/v1/jobs/{job_id}/retry")
+    def retry(request: Request, job_id: uuid.UUID, idempotency_key: str = Header(alias="Idempotency-Key")):
+        with Session(app.state.engine, expire_on_commit=False) as session:
+            with session.begin():
+                actor = _actor(request, session)
+                job, replay = retry_job(session, actor, job_id, idempotency_key)
+                data = _job_data(job)
+            return JSONResponse(status_code=200 if replay else 201, content=data)
 
     @app.get("/v1/jobs/{job_id}/attempts")
     def get_attempts(request: Request, job_id: uuid.UUID):
@@ -247,6 +285,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "status": attempt.status,
                     "phase": attempt.phase,
                     "error_code": attempt.error_code,
+                    "cleanup_confirmed": attempt.cleanup_confirmed,
                     "started_at": attempt.started_at.isoformat() if attempt.started_at else None,
                     "finished_at": attempt.finished_at.isoformat() if attempt.finished_at else None,
                 }
@@ -358,6 +397,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             with session.begin():
                 worker = authenticate_worker(session, authorization)
                 response = heartbeat(session, worker, attempt_id, body.fence)
+            return response
+
+    @app.post("/internal/v1/attempts/{attempt_id}/cancelled")
+    def mark_cancelled(attempt_id: uuid.UUID, body: CancelledRequest, authorization: str | None = Header(default=None)):
+        with Session(app.state.engine, expire_on_commit=False) as session:
+            with session.begin():
+                worker = authenticate_worker(session, authorization)
+                response = acknowledge_cancelled(
+                    session, worker, attempt_id, body.fence, body.cleanup_confirmed
+                )
             return response
 
     return app
