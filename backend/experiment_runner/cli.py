@@ -1,15 +1,17 @@
 """Local operator commands for the first backend slice."""
 
 import argparse
+import hashlib
 import json
 import re
+import secrets
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
 from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
-from .models import User, WorkloadVersion, Workspace
+from .models import User, Worker, WorkloadVersion, Workspace
 from .settings import Settings
 
 
@@ -72,6 +74,36 @@ def init_demo(session: Session) -> User:
     return user
 
 
+def register_worker(session: Session, workspace_name: str, name: str, workload_ref: str) -> tuple[Worker, str]:
+    workspace = session.scalar(select(Workspace).where(Workspace.name == workspace_name))
+    if workspace is None:
+        raise ValueError(f"workspace {workspace_name!r} does not exist")
+    if not name or len(name) > 100:
+        raise ValueError("worker name must be 1 to 100 characters")
+    if ":" not in workload_ref:
+        raise ValueError("workload must be NAME:VERSION")
+    workload_name, version_name = workload_ref.rsplit(":", 1)
+    version = session.scalar(
+        select(WorkloadVersion).where(
+            WorkloadVersion.name == workload_name, WorkloadVersion.version == version_name
+        )
+    )
+    if version is None:
+        raise ValueError("workload version is not registered")
+    if session.scalar(select(Worker).where(Worker.workspace_id == workspace.id, Worker.name == name)):
+        raise ValueError("worker name already exists; credentials cannot be shown again")
+    token = secrets.token_urlsafe(32)
+    worker = Worker(
+        workspace_id=workspace.id,
+        name=name,
+        credential_hash=hashlib.sha256(token.encode()).hexdigest(),
+        supported_versions=[str(version.id)],
+    )
+    session.add(worker)
+    session.flush()
+    return worker, token
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -79,6 +111,10 @@ def main() -> None:
     register = subparsers.add_parser("register-workload", help="Register an immutable approved workload")
     register.add_argument("--definition", required=True, type=Path)
     register.add_argument("--image-digest", required=True)
+    worker_parser = subparsers.add_parser("register-worker", help="Register a host worker; show its secret once")
+    worker_parser.add_argument("--workspace", default="demo")
+    worker_parser.add_argument("--name", required=True)
+    worker_parser.add_argument("--workload", required=True, help="NAME:VERSION")
     args = parser.parse_args()
 
     engine = create_engine(Settings.from_environment().database_url, pool_pre_ping=True)
@@ -86,10 +122,14 @@ def main() -> None:
         if args.command == "init-demo":
             user = init_demo(session)
             print(f"demo user: {user.id}")
-        else:
+        elif args.command == "register-workload":
             definition = json.loads(args.definition.read_text(encoding="utf-8"))
             version = register_workload(session, definition, args.image_digest)
             print(f"workload version: {version.id}")
+        else:
+            worker, token = register_worker(session, args.workspace, args.name, args.workload)
+            print(f"worker id: {worker.id}")
+            print(f"worker credential (shown once): {token}")
 
 
 if __name__ == "__main__":

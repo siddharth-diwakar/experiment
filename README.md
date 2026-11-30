@@ -4,7 +4,7 @@ Experiment Runner is a private platform for submitting approved Python experimen
 
 ## Current state
 
-Part 1 provides the approved `numeric_experiment` v1 workload and its versioned input and result schemas. Part 2 adds PostgreSQL migrations, immutable workload registration, validated and idempotent submissions, and job reads. Jobs remain queued until the host worker is added in Part 3. The API is currently for loopback development; pilot authentication comes later.
+Part 1 provides the approved `numeric_experiment` v1 workload and its versioned input and result schemas. Part 2 adds PostgreSQL migrations, immutable workload registration, validated and idempotent submissions, and job reads. Part 3 adds worker credentials, attempt records, a host-side Docker supervisor, and validated metrics publication. The API is currently for loopback development; pilot authentication comes later.
 
 ## Run the reference workload locally
 
@@ -29,7 +29,7 @@ The script writes `metrics.json` and `values.csv`. It rejects invalid parameters
 
 The image can be built with `docker build -t experiment-runner/numeric-experiment:1 workloads/numeric_experiment/v1` when Docker is running. Registration records the local image ID (`sha256:…`) as the immutable execution reference; the tag is only a build label.
 
-## Run the submission API locally
+## Run the first complete job locally
 
 Start PostgreSQL and install the dependencies above. Docker Compose binds PostgreSQL to loopback and keeps its data in a named volume:
 
@@ -51,6 +51,13 @@ PYTHONPATH=backend .venv/bin/python -m experiment_runner.cli register-workload \
   --image-digest "$IMAGE_DIGEST"
 ```
 
+Register a host worker and save the credential printed once. The API stores only its hash.
+
+```sh
+PYTHONPATH=backend .venv/bin/python -m experiment_runner.cli register-worker \
+  --name local-worker --workload numeric_experiment:1
+```
+
 Run the API on loopback and submit a job:
 
 ```sh
@@ -63,6 +70,24 @@ curl -X POST http://127.0.0.1:8000/v1/jobs \
   -d '{"workload":{"name":"numeric_experiment","version":"1"},"parameters":{"seed":42,"input_size":512,"iterations":100}}'
 ```
 
-The response includes a stable job ID. Repeat the same request and key to retrieve it again. `GET /v1/jobs/{id}` and `GET /v1/jobs` read persisted jobs. Demo access uses one fixed identity and rejects non-loopback clients; it is disabled unless `EXPERIMENT_RUNNER_DEMO_MODE=true`.
+Run one assignment from a second terminal, setting the saved credential there. The Docker SDK uses `DOCKER_HOST` when set; for Colima, point it to that runtime's socket. The supervisor may also run without `--once` to keep polling.
 
-For PostgreSQL integration tests, create a disposable database named `experiment_test`, set `EXPERIMENT_RUNNER_TEST_DATABASE_URL` to its connection URL, and run `.venv/bin/python -m pytest`. The integration fixture truncates that database between tests. Without this variable, those tests skip while the workload tests still run.
+```sh
+export EXPERIMENT_RUNNER_WORKER_TOKEN='paste-the-credential-shown-once'
+.venv/bin/python worker/supervisor.py --once
+```
+
+The response includes a stable job ID. Repeat the same request and key to retrieve it again. `GET /v1/jobs/{id}` returns its status and, after success, validated metrics. `GET /v1/jobs/{id}/attempts` shows the assignment. Demo access uses one fixed identity and rejects non-loopback clients; it is disabled unless `EXPERIMENT_RUNNER_DEMO_MODE=true`.
+
+This slice uses a fixed 180-second assignment deadline. Lease renewal, worker-loss recovery, cancellation, logs, and downloadable artifacts follow in later parts. The worker checks the optional `values.csv` file against output type and size limits, while only metrics are published in Part 3.
+
+For PostgreSQL integration tests, create a disposable database named `experiment_test`, set `EXPERIMENT_RUNNER_TEST_DATABASE_URL` to its connection URL, and run `.venv/bin/python -m pytest`. The integration fixture truncates that database between tests. Set `EXPERIMENT_RUNNER_TEST_IMAGE_DIGEST` to the built image ID and ensure the Docker SDK can reach the daemon to include the real-container test. With the Compose database, the setup is:
+
+```sh
+docker compose exec -T postgres createdb -U experiment experiment_test
+export EXPERIMENT_RUNNER_TEST_DATABASE_URL='postgresql+psycopg://experiment:experiment@127.0.0.1:55433/experiment_test'
+export EXPERIMENT_RUNNER_TEST_IMAGE_DIGEST="$IMAGE_DIGEST"
+.venv/bin/python -m pytest
+```
+
+Without these variables, the corresponding integration tests skip.

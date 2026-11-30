@@ -40,10 +40,16 @@ def database_url(monkeypatch):
     command.upgrade(config, "head")
     engine = create_engine(url)
     with engine.begin() as connection:
-        connection.execute(text("TRUNCATE job_events, submission_keys, jobs, workload_versions, users, workspaces RESTART IDENTITY CASCADE"))
+        connection.execute(text(
+            "TRUNCATE job_results, attempts, workers, job_events, submission_keys, jobs, "
+            "workload_versions, users, workspaces RESTART IDENTITY CASCADE"
+        ))
     with Session(engine) as session, session.begin():
         init_demo(session)
-        register_workload(session, DEFINITION, "sha256:" + "a" * 64)
+        register_workload(
+            session, DEFINITION,
+            os.environ.get("EXPERIMENT_RUNNER_TEST_IMAGE_DIGEST", "sha256:" + "a" * 64),
+        )
     engine.dispose()
     return url
 

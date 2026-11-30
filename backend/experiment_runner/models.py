@@ -10,6 +10,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     String,
@@ -97,6 +98,14 @@ class Job(Base):
     parent_job_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("jobs.id"))
     workload_version: Mapped[WorkloadVersion] = relationship()
     __table_args__ = (
+        ForeignKeyConstraint(
+            ["id", "current_attempt_id"], ["attempts.job_id", "attempts.id"],
+            name="fk_jobs_current_attempt", use_alter=True,
+        ),
+        ForeignKeyConstraint(
+            ["id", "authoritative_attempt_id"], ["attempts.job_id", "attempts.id"],
+            name="fk_jobs_authoritative_attempt", use_alter=True,
+        ),
         CheckConstraint("attempt_count >= 0 AND max_attempts > 0", name="ck_job_attempt_budget"),
         CheckConstraint(
             "status IN ('QUEUED','RUNNING','RETRY_WAIT','CANCEL_REQUESTED','SUCCEEDED','FAILED','CANCELLED')",
@@ -133,3 +142,62 @@ class JobEvent(Base):
     safe_details: Mapped[dict] = mapped_column(JsonValue, nullable=False, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
     __table_args__ = (Index("ix_job_events_job_id_id", "job_id", "id"),)
+
+
+class Worker(Base):
+    __tablename__ = "workers"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    workspace_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workspaces.id"), nullable=False)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    credential_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    supported_versions: Mapped[list[str]] = mapped_column(JsonValue, nullable=False)
+    last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (UniqueConstraint("workspace_id", "name", name="uq_worker_workspace_name"),)
+
+
+class Attempt(Base):
+    __tablename__ = "attempts"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    job_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("jobs.id"), nullable=False)
+    attempt_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    worker_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("workers.id"), nullable=False)
+    claim_request_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    phase: Mapped[str] = mapped_column(String(20), nullable=False)
+    status: Mapped[str] = mapped_column(String(20), nullable=False)
+    lease_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    attempt_deadline_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    container_id: Mapped[str | None] = mapped_column(String(64))
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    exit_code: Mapped[int | None] = mapped_column(Integer)
+    error_code: Mapped[str | None] = mapped_column(String(50))
+    completion_manifest_hash: Mapped[str | None] = mapped_column(String(64))
+    cleanup_confirmed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    __table_args__ = (
+        UniqueConstraint("job_id", "id", name="uq_attempt_job_id"),
+        UniqueConstraint("job_id", "attempt_no", name="uq_attempt_job_number"),
+        UniqueConstraint("worker_id", "claim_request_id", name="uq_attempt_worker_claim"),
+        CheckConstraint("attempt_no > 0", name="ck_attempt_no_positive"),
+        CheckConstraint("status IN ('ACTIVE','SUCCEEDED','FAILED','LOST','CANCELLED')", name="ck_attempt_status"),
+        CheckConstraint("phase IN ('STARTING','EXECUTING','PUBLISHING')", name="ck_attempt_phase"),
+        Index("ix_attempts_active_lease_expiry", "lease_expires_at", postgresql_where=text("status = 'ACTIVE'")),
+    )
+
+
+class JobResult(Base):
+    __tablename__ = "job_results"
+
+    job_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("jobs.id"), primary_key=True)
+    attempt_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False)
+    validated_metrics: Mapped[dict] = mapped_column(JsonValue, nullable=False)
+    manifest_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    committed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["job_id", "attempt_id"], ["attempts.job_id", "attempts.id"],
+            name="fk_job_results_attempt",
+        ),
+    )

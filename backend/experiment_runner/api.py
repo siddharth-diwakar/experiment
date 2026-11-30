@@ -7,8 +7,9 @@ import json
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
+from typing import Literal
 
-from fastapi import FastAPI, Header, Query, Request
+from fastapi import FastAPI, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
@@ -16,7 +17,8 @@ from sqlalchemy import create_engine, select, text, tuple_
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from .models import Job, User, WorkloadVersion
+from .execution import authenticate_worker, claim_job, complete, started
+from .models import Attempt, Job, JobResult, User, WorkloadVersion
 from .service import ServiceError, submit_job
 from .settings import Settings
 
@@ -33,6 +35,26 @@ class JobRequest(BaseModel):
     parameters: dict
     label: str | None = Field(default=None, max_length=128)
     group_id: uuid.UUID | None = None
+
+
+class ClaimRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    claim_request_id: uuid.UUID
+
+
+class StartedRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    fence: int = Field(ge=1)
+    container_id: str = Field(min_length=12, max_length=64)
+
+
+class CompleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    fence: int = Field(ge=1)
+    outcome: Literal["SUCCEEDED", "FAILED"]
+    metrics: dict | None = None
+    error_code: str | None = Field(default=None, max_length=50)
+    exit_code: int | None = None
 
 
 def _error(request: Request, status: int, code: str, message: str, fields: dict | None = None) -> JSONResponse:
@@ -64,7 +86,7 @@ def _actor(request: Request, session: Session) -> User:
     return actor
 
 
-def _job_data(job: Job) -> dict:
+def _job_data(job: Job, result: JobResult | None = None) -> dict:
     return {
         "id": str(job.id),
         "status": job.status,
@@ -75,7 +97,10 @@ def _job_data(job: Job) -> dict:
         "parameters": job.resolved_parameters,
         "limits": job.resolved_limits,
         "attempt_count": job.attempt_count,
+        "current_attempt_id": str(job.current_attempt_id) if job.current_attempt_id else None,
+        "authoritative_attempt_id": str(job.authoritative_attempt_id) if job.authoritative_attempt_id else None,
         "max_attempts": job.max_attempts,
+        "result": result.validated_metrics if result else None,
         "created_at": job.created_at.isoformat(),
         "finished_at": job.finished_at.isoformat() if job.finished_at else None,
         "url": f"/v1/jobs/{job.id}",
@@ -178,7 +203,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             job = session.scalar(select(Job).where(Job.id == job_id, Job.workspace_id == actor.workspace_id))
             if job is None:
                 raise ServiceError(404, "JOB_NOT_FOUND", "Job not found")
-            return _job_data(job)
+            return _job_data(job, session.get(JobResult, job.id))
+
+    @app.get("/v1/jobs/{job_id}/attempts")
+    def get_attempts(request: Request, job_id: uuid.UUID):
+        with Session(app.state.engine) as session:
+            actor = _actor(request, session)
+            job = session.scalar(select(Job).where(Job.id == job_id, Job.workspace_id == actor.workspace_id))
+            if job is None:
+                raise ServiceError(404, "JOB_NOT_FOUND", "Job not found")
+            attempts = session.scalars(select(Attempt).where(Attempt.job_id == job.id).order_by(Attempt.attempt_no)).all()
+            return {"items": [
+                {
+                    "id": str(attempt.id),
+                    "attempt_no": attempt.attempt_no,
+                    "status": attempt.status,
+                    "phase": attempt.phase,
+                    "error_code": attempt.error_code,
+                    "started_at": attempt.started_at.isoformat() if attempt.started_at else None,
+                    "finished_at": attempt.finished_at.isoformat() if attempt.finished_at else None,
+                }
+                for attempt in attempts
+            ]}
 
     @app.get("/v1/jobs")
     def list_jobs(
@@ -202,5 +248,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             has_more = len(jobs) > limit
             page = jobs[:limit]
             return {"items": [_job_data(job) for job in page], "next_cursor": _encode_cursor(page[-1]) if has_more else None}
+
+    @app.post("/internal/v1/claims")
+    def claim(body: ClaimRequest, authorization: str | None = Header(default=None)):
+        with Session(app.state.engine, expire_on_commit=False) as session:
+            with session.begin():
+                worker = authenticate_worker(session, authorization)
+                assignment = claim_job(session, worker, body.claim_request_id)
+            return assignment if assignment is not None else Response(status_code=204)
+
+    @app.post("/internal/v1/attempts/{attempt_id}/started")
+    def mark_started(attempt_id: uuid.UUID, body: StartedRequest, authorization: str | None = Header(default=None)):
+        with Session(app.state.engine, expire_on_commit=False) as session:
+            with session.begin():
+                worker = authenticate_worker(session, authorization)
+                response = started(session, worker, attempt_id, body.fence, body.container_id)
+            return response
+
+    @app.post("/internal/v1/attempts/{attempt_id}/complete")
+    def mark_complete(attempt_id: uuid.UUID, body: CompleteRequest, authorization: str | None = Header(default=None)):
+        with Session(app.state.engine, expire_on_commit=False) as session:
+            with session.begin():
+                worker = authenticate_worker(session, authorization)
+                response = complete(session, worker, attempt_id, body.model_dump())
+            return response
 
     return app
