@@ -4,7 +4,7 @@ Experiment Runner is a private platform for submitting approved Python experimen
 
 ## Current state
 
-Part 1 provides the approved `numeric_experiment` v1 workload and its versioned input and result schemas. Part 2 adds PostgreSQL migrations, immutable workload registration, validated and idempotent submissions, and job reads. Part 3 adds worker credentials, attempt records, a host-side Docker supervisor, and validated metrics publication. The API is currently for loopback development; pilot authentication comes later.
+Part 1 provides the approved `numeric_experiment` v1 workload and its versioned input and result schemas. Part 2 adds PostgreSQL migrations, immutable workload registration, validated and idempotent submissions, and job reads. Part 3 adds worker credentials, attempt records, a host-side Docker supervisor, and validated metrics publication. Part 4 verifies concurrent claims, workspace capacity, worker compatibility, and claim retries against PostgreSQL. The API is currently for loopback development; pilot authentication comes later.
 
 ## Run the reference workload locally
 
@@ -25,7 +25,7 @@ mkdir -p run-output
   --output-dir run-output
 ```
 
-The script writes `metrics.json` and `values.csv`. It rejects invalid parameters before creating output files. The future worker will supply the same fixed command, a read-only parameters file, a dedicated output directory, and the limits in the workload definition.
+The script writes `metrics.json` and `values.csv`. It rejects invalid parameters before creating output files. The host worker supplies the same fixed command, a read-only parameters file, a dedicated output directory, and the limits in the workload definition.
 
 The image can be built with `docker build -t experiment-runner/numeric-experiment:1 workloads/numeric_experiment/v1` when Docker is running. Registration records the local image ID (`sha256:…`) as the immutable execution reference; the tag is only a build label.
 
@@ -78,6 +78,8 @@ export EXPERIMENT_RUNNER_WORKER_TOKEN='paste-the-credential-shown-once'
 ```
 
 The response includes a stable job ID. Repeat the same request and key to retrieve it again. `GET /v1/jobs/{id}` returns its status and, after success, validated metrics. `GET /v1/jobs/{id}/attempts` shows the assignment. Demo access uses one fixed identity and rejects non-loopback clients; it is disabled unless `EXPERIMENT_RUNNER_DEMO_MODE=true`.
+
+Each worker has one active assignment at a time. Claims obey the workspace's active lease limit, skip workload versions the worker does not support or that an operator has disabled, and replay the same assignment when a worker retries its claim request ID after losing a response. A successful empty claim returns 204 so the worker can poll again with a new request ID.
 
 This slice uses a fixed 180-second assignment deadline. Lease renewal, worker-loss recovery, cancellation, logs, and downloadable artifacts follow in later parts. The worker checks the optional `values.csv` file against output type and size limits, while only metrics are published in Part 3.
 

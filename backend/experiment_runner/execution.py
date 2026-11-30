@@ -9,7 +9,7 @@ from jsonschema import Draft202012Validator
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from .models import Attempt, Job, JobEvent, JobResult, Worker, Workspace
+from .models import Attempt, Job, JobEvent, JobResult, Worker, WorkloadVersion, Workspace
 from .service import ServiceError
 
 
@@ -88,7 +88,12 @@ def claim_job(session: Session, worker: Worker, claim_request_id: uuid.UUID) -> 
         return None
     job = session.scalar(
         select(Job)
-        .where(Job.workspace_id == workspace.id, Job.status == "QUEUED", Job.workload_version_id.in_(supported_ids))
+        .where(
+            Job.workspace_id == workspace.id,
+            Job.status == "QUEUED",
+            Job.workload_version_id.in_(supported_ids),
+            Job.workload_version.has(WorkloadVersion.enabled.is_(True)),
+        )
         .order_by(Job.ready_at, Job.created_at, Job.id)
         .with_for_update(skip_locked=True)
         .limit(1)
