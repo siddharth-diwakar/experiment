@@ -4,7 +4,7 @@ Experiment Runner is a private platform for submitting approved Python experimen
 
 ## Current state
 
-Part 1 provides the approved `numeric_experiment` v1 workload and its versioned input and result schemas. Part 2 adds PostgreSQL migrations, immutable workload registration, validated and idempotent submissions, and job reads. Part 3 adds worker credentials, attempt records, and a host-side Docker supervisor. Part 4 verifies concurrent claims, workspace capacity, worker compatibility, and claim retries against PostgreSQL. Part 5 adds renewable leases, a reconciler, bounded retries, and stale-attempt rejection. Part 6 adds attempt-scoped artifact uploads and atomic result publication. Part 7 adds cancellation and manual retry as a new linked job. Part 8 adds incremental attempt logs, event pages, authorized artifact downloads, and retention cleanup. The API is currently for loopback development; pilot authentication comes later.
+Part 1 provides the approved `numeric_experiment` v1 workload and its versioned input and result schemas. Part 2 adds PostgreSQL migrations, immutable workload registration, validated and idempotent submissions, and job reads. Part 3 adds worker credentials, attempt records, and a host-side Docker supervisor. Part 4 verifies concurrent claims, workspace capacity, worker compatibility, and claim retries against PostgreSQL. Part 5 adds renewable leases, a reconciler, bounded retries, and stale-attempt rejection. Part 6 adds attempt-scoped artifact uploads and atomic result publication. Part 7 adds cancellation and manual retry as a new linked job. Part 8 adds incremental attempt logs, event pages, authorized artifact downloads, and retention cleanup. Part 9 is underway: invited users can now use expiring API tokens. GitHub browser login and the interface remain to be built.
 
 ## Run the reference workload locally
 
@@ -87,6 +87,22 @@ export EXPERIMENT_RUNNER_WORKER_TOKEN='paste-the-credential-shown-once'
 The response includes a stable job ID. Repeat the same request and key to retrieve it again. `GET /v1/jobs/{id}` returns its status and, after success, validated metrics. `GET /v1/jobs/{id}/attempts` shows the assignment. Demo access uses one fixed identity and rejects non-loopback clients; it is disabled unless `EXPERIMENT_RUNNER_DEMO_MODE=true`.
 
 `POST /v1/jobs/{id}/cancel` is safe to repeat. Queued work cancels immediately. Running work enters `CANCEL_REQUESTED`; the worker stops its container and confirms cleanup, or the reconciler records logical cancellation by the 15-second deadline. `GET /v1/jobs/{id}/attempts` includes `cleanup_confirmed` so those outcomes remain distinct. For a failed or cancelled job, `POST /v1/jobs/{id}/retry` requires a new `Idempotency-Key` and creates a queued job with `parent_job_id` pointing to the original. Repeating that key returns the same new job. To clone with changed parameters, use the workload and parameters from `GET /v1/jobs/{id}` in a new `POST /v1/jobs` request with a new key.
+
+## Invite users and issue API tokens
+
+For a non-demo workspace, create the workspace, invite a user by their **numeric** GitHub ID, and issue an expiring token. The token is shown only once; only its SHA-256 hash is stored. Keep the raw token outside source control. Use HTTPS when sending it to a nonlocal API.
+
+```sh
+PYTHONPATH=backend .venv/bin/python -m experiment_runner.cli create-workspace --name team
+PYTHONPATH=backend .venv/bin/python -m experiment_runner.cli invite-user \
+  --workspace team --github-id 12345678 --name 'Team member' --role contributor
+PYTHONPATH=backend .venv/bin/python -m experiment_runner.cli issue-token \
+  --github-id 12345678 --label 'demo script' --days 30
+```
+
+Set `EXPERIMENT_RUNNER_DEMO_MODE=false` for the API and pass the shown token as `Authorization: Bearer er_user_…` to human `/v1` routes. `GET /v1/me` returns the authenticated user's ID, role, and workspace. A token follows its user's permissions: contributors can read workspace jobs and cancel or retry their own jobs; operators can also control other users' jobs. Worker credentials only authenticate `/internal/v1` routes. Revoke a token by its printed ID with `PYTHONPATH=backend .venv/bin/python -m experiment_runner.cli revoke-token --id TOKEN_ID`. Tokens expire after the requested 1 to 365 days; disabled users lose access immediately. Local demo access remains available only when demo mode is explicitly enabled and the client is on loopback. GitHub login and browser sessions are still pending.
+
+Register workers for the new workspace with `register-worker --workspace team --name NAME --workload numeric_experiment:1`; the command defaults to the local `demo` workspace otherwise.
 
 The worker uploads `metrics.json` and any optional allowlisted output through the API. The API stores staged files under `EXPERIMENT_RUNNER_ARTIFACT_ROOT` (default `run-output/artifacts`), validates their checksums and limits, and commits their metadata with the result. Keep this directory on persistent storage in a deployment. `GET /v1/jobs/{id}` returns validated metrics and committed artifact metadata. `GET /v1/jobs/{id}/artifacts` lists published files and their hashes; `GET /v1/artifacts/{artifact_id}/download` serves an authorized file until it expires, then returns 410.
 

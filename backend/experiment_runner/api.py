@@ -30,6 +30,7 @@ from .execution import (
 )
 from .job_controls import can_control, cancel_job, retry_job
 from .history import MAX_LOG_CHUNK_BYTES, append_log, mark_logs_truncated
+from .human_auth import authenticate_user_token
 from .models import Artifact, Attempt, Job, JobEvent, JobResult, LogChunk, User, WorkloadVersion
 from .service import ServiceError, submit_job
 from .settings import Settings
@@ -96,8 +97,11 @@ def _error(request: Request, status: int, code: str, message: str, fields: dict 
 
 
 def _actor(request: Request, session: Session) -> User:
+    authorization = request.headers.get("Authorization")
+    if authorization is not None:
+        return authenticate_user_token(session, authorization)
     if not request.app.state.settings.demo_mode:
-        raise ServiceError(401, "AUTH_REQUIRED", "Human authentication is not configured")
+        raise ServiceError(401, "AUTH_REQUIRED", "Human authentication is required")
     try:
         local = request.client is not None and ipaddress.ip_address(request.client.host).is_loopback
     except ValueError:
@@ -203,6 +207,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with app.state.engine.connect() as connection:
             connection.execute(text("SELECT 1"))
         return {"status": "ok", "checks": ["database"]}
+
+    @app.get("/v1/me")
+    def current_user(request: Request):
+        with Session(app.state.engine) as session:
+            actor = _actor(request, session)
+            return {
+                "id": str(actor.id), "display_name": actor.display_name,
+                "role": actor.role, "workspace_id": str(actor.workspace_id),
+            }
 
     @app.get("/v1/workloads")
     def workloads(request: Request):

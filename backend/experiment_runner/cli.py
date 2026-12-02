@@ -5,6 +5,7 @@ import hashlib
 import json
 import re
 import secrets
+import uuid
 from pathlib import Path
 
 from jsonschema import Draft202012Validator
@@ -12,6 +13,7 @@ from sqlalchemy import create_engine, select
 from sqlalchemy.orm import Session
 
 from .models import User, Worker, WorkloadVersion, Workspace
+from .human_auth import create_workspace, invite_user, issue_token, revoke_token
 from .settings import Settings
 
 
@@ -115,6 +117,19 @@ def main() -> None:
     worker_parser.add_argument("--workspace", default="demo")
     worker_parser.add_argument("--name", required=True)
     worker_parser.add_argument("--workload", required=True, help="NAME:VERSION")
+    workspace_parser = subparsers.add_parser("create-workspace", help="Create a workspace for invited users")
+    workspace_parser.add_argument("--name", required=True)
+    invite_parser = subparsers.add_parser("invite-user", help="Add an invited human identity")
+    invite_parser.add_argument("--workspace", default="demo")
+    invite_parser.add_argument("--github-id", type=int, required=True)
+    invite_parser.add_argument("--name", required=True)
+    invite_parser.add_argument("--role", choices=["contributor", "operator"], default="contributor")
+    token_parser = subparsers.add_parser("issue-token", help="Issue an expiring user API credential")
+    token_parser.add_argument("--github-id", type=int, required=True)
+    token_parser.add_argument("--label", required=True)
+    token_parser.add_argument("--days", type=int, default=30)
+    revoke_parser = subparsers.add_parser("revoke-token", help="Revoke a user API credential by ID")
+    revoke_parser.add_argument("--id", type=uuid.UUID, required=True)
     args = parser.parse_args()
 
     engine = create_engine(Settings.from_environment().database_url, pool_pre_ping=True)
@@ -126,10 +141,24 @@ def main() -> None:
             definition = json.loads(args.definition.read_text(encoding="utf-8"))
             version = register_workload(session, definition, args.image_digest)
             print(f"workload version: {version.id}")
-        else:
+        elif args.command == "register-worker":
             worker, token = register_worker(session, args.workspace, args.name, args.workload)
             print(f"worker id: {worker.id}")
             print(f"worker credential (shown once): {token}")
+        elif args.command == "create-workspace":
+            workspace = create_workspace(session, args.name)
+            print(f"workspace: {workspace.id}")
+        elif args.command == "invite-user":
+            user = invite_user(session, args.workspace, args.github_id, args.name, args.role)
+            print(f"invited user: {user.id}")
+        elif args.command == "issue-token":
+            token, raw = issue_token(session, args.github_id, args.label, args.days)
+            print(f"user API token id: {token.id}")
+            print(f"expires at: {token.expires_at.isoformat()}")
+            print(f"user API credential (shown once): {raw}")
+        else:
+            token = revoke_token(session, args.id)
+            print(f"revoked user API token: {token.id}")
 
 
 if __name__ == "__main__":
