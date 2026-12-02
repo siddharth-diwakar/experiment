@@ -11,25 +11,26 @@ import re
 import tempfile
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
 from fastapi import FastAPI, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import create_engine, select, text, tuple_
+from sqlalchemy import create_engine, func, select, text, tuple_
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from .artifact_storage import publish_file
+from .artifact_storage import file_sha256, publish_file, stored_path
 from .execution import (
     acknowledge_cancelled, artifact_upload_limit, authenticate_worker, claim_job,
     complete, heartbeat, stage_artifact, started,
 )
 from .job_controls import can_control, cancel_job, retry_job
-from .models import Artifact, Attempt, Job, JobResult, User, WorkloadVersion
+from .history import MAX_LOG_CHUNK_BYTES, append_log, mark_logs_truncated
+from .models import Artifact, Attempt, Job, JobEvent, JobResult, LogChunk, User, WorkloadVersion
 from .service import ServiceError, submit_job
 from .settings import Settings
 
@@ -131,6 +132,17 @@ def _job_data(job: Job, result: JobResult | None = None) -> dict:
         "created_at": job.created_at.isoformat(),
         "finished_at": job.finished_at.isoformat() if job.finished_at else None,
         "url": f"/v1/jobs/{job.id}",
+    }
+
+
+def _artifact_data(artifact: Artifact, job: Job, now: datetime) -> dict:
+    expires_at = artifact.expires_at or (job.finished_at + timedelta(days=7) if job.finished_at else None)
+    expired = artifact.state == "EXPIRED" or (expires_at is not None and expires_at <= now)
+    return {
+        "id": str(artifact.id), "name": artifact.name, "size_bytes": artifact.size_bytes,
+        "sha256": artifact.sha256, "state": "EXPIRED" if expired else artifact.state,
+        "expires_at": expires_at.isoformat() if expires_at else None,
+        "download_url": None if expired else f"/v1/artifacts/{artifact.id}/download",
     }
 
 
@@ -236,11 +248,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 artifacts = session.scalars(
                     select(Artifact).where(
                         Artifact.attempt_id == job.authoritative_attempt_id,
-                        Artifact.state == "COMMITTED",
+                        Artifact.state.in_(["COMMITTED", "EXPIRED"]),
                     ).order_by(Artifact.name)
                 ).all()
+            now = session.scalar(select(func.clock_timestamp()))
             data["artifacts"] = [
-                {"name": artifact.name, "size_bytes": artifact.size_bytes, "sha256": artifact.sha256}
+                _artifact_data(artifact, job, now)
                 for artifact in artifacts
             ]
             actions = ["clone"]
@@ -286,11 +299,119 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "phase": attempt.phase,
                     "error_code": attempt.error_code,
                     "cleanup_confirmed": attempt.cleanup_confirmed,
+                    "logs_truncated": attempt.logs_truncated,
                     "started_at": attempt.started_at.isoformat() if attempt.started_at else None,
                     "finished_at": attempt.finished_at.isoformat() if attempt.finished_at else None,
                 }
                 for attempt in attempts
             ]}
+
+    @app.get("/v1/jobs/{job_id}/logs")
+    def get_logs(
+        request: Request, job_id: uuid.UUID, attempt_id: uuid.UUID,
+        after: int = Query(default=0, ge=0), limit: int = Query(default=100, ge=1, le=100),
+    ):
+        with Session(app.state.engine) as session:
+            actor = _actor(request, session)
+            job = session.scalar(select(Job).where(Job.id == job_id, Job.workspace_id == actor.workspace_id))
+            if job is None:
+                raise ServiceError(404, "JOB_NOT_FOUND", "Job not found")
+            attempt = session.scalar(select(Attempt).where(Attempt.id == attempt_id, Attempt.job_id == job.id))
+            if attempt is None:
+                raise ServiceError(404, "ATTEMPT_NOT_FOUND", "Attempt not found")
+            rows = session.scalars(
+                select(LogChunk).where(LogChunk.attempt_id == attempt_id, LogChunk.sequence > after)
+                .order_by(LogChunk.sequence).limit(limit + 1)
+            ).all()
+            page = rows[:limit]
+            now = session.scalar(select(func.clock_timestamp()))
+            expired_by_age = job.finished_at is not None and job.finished_at + timedelta(days=7) <= now
+            return {
+                "attempt_id": str(attempt_id),
+                "logs_truncated": attempt.logs_truncated,
+                "items": [
+                    {
+                        "sequence": row.sequence, "stream": row.stream,
+                        "text": None if row.payload is None or expired_by_age else row.payload.decode("utf-8", errors="replace"),
+                        "sha256": row.payload_hash,
+                        "expired": row.payload is None or expired_by_age,
+                        "ingested_at": row.ingested_at.isoformat(),
+                    }
+                    for row in page
+                ],
+                "next_cursor": page[-1].sequence if len(rows) > limit else None,
+            }
+
+    @app.get("/v1/jobs/{job_id}/events")
+    def get_events(
+        request: Request, job_id: uuid.UUID,
+        after: int = Query(default=0, ge=0), limit: int = Query(default=100, ge=1, le=100),
+    ):
+        with Session(app.state.engine) as session:
+            actor = _actor(request, session)
+            job = session.scalar(select(Job).where(Job.id == job_id, Job.workspace_id == actor.workspace_id))
+            if job is None:
+                raise ServiceError(404, "JOB_NOT_FOUND", "Job not found")
+            rows = session.scalars(
+                select(JobEvent).where(JobEvent.job_id == job.id, JobEvent.id > after)
+                .order_by(JobEvent.id).limit(limit + 1)
+            ).all()
+            page = rows[:limit]
+            return {
+                "items": [
+                    {
+                        "id": event.id, "attempt_id": str(event.attempt_id) if event.attempt_id else None,
+                        "type": event.event_type, "details": event.safe_details,
+                        "created_at": event.created_at.isoformat(),
+                    }
+                    for event in page
+                ],
+                "next_cursor": page[-1].id if len(rows) > limit else None,
+            }
+
+    @app.get("/v1/jobs/{job_id}/artifacts")
+    def get_artifacts(request: Request, job_id: uuid.UUID):
+        with Session(app.state.engine) as session:
+            actor = _actor(request, session)
+            job = session.scalar(select(Job).where(Job.id == job_id, Job.workspace_id == actor.workspace_id))
+            if job is None:
+                raise ServiceError(404, "JOB_NOT_FOUND", "Job not found")
+            artifacts = []
+            if job.authoritative_attempt_id:
+                artifacts = session.scalars(
+                    select(Artifact).where(
+                        Artifact.attempt_id == job.authoritative_attempt_id,
+                        Artifact.state.in_(["COMMITTED", "EXPIRED"]),
+                    ).order_by(Artifact.name)
+                ).all()
+            now = session.scalar(select(func.clock_timestamp()))
+            return {"items": [_artifact_data(artifact, job, now) for artifact in artifacts]}
+
+    @app.get("/v1/artifacts/{artifact_id}/download")
+    def download_artifact(request: Request, artifact_id: uuid.UUID):
+        with Session(app.state.engine) as session:
+            actor = _actor(request, session)
+            artifact = session.get(Artifact, artifact_id)
+            if artifact is None:
+                raise ServiceError(404, "ARTIFACT_NOT_FOUND", "Artifact not found")
+            attempt = session.get(Attempt, artifact.attempt_id)
+            job = session.get(Job, attempt.job_id)
+            if job.workspace_id != actor.workspace_id or job.authoritative_attempt_id != attempt.id:
+                raise ServiceError(404, "ARTIFACT_NOT_FOUND", "Artifact not found")
+            now = session.scalar(select(func.clock_timestamp()))
+            if artifact.state == "EXPIRED" or (artifact.expires_at and artifact.expires_at <= now) or (
+                job.finished_at and job.finished_at + timedelta(days=7) <= now
+            ):
+                raise ServiceError(410, "ARTIFACT_EXPIRED", "Artifact has expired")
+            if artifact.state != "COMMITTED":
+                raise ServiceError(404, "ARTIFACT_NOT_FOUND", "Artifact not found")
+            path = stored_path(app.state.settings.artifact_root, artifact.storage_key)
+            if not path.is_file() or path.stat().st_size != artifact.size_bytes or file_sha256(path) != artifact.sha256:
+                raise ServiceError(503, "ARTIFACT_UNAVAILABLE", "Published artifact is unavailable")
+            return FileResponse(
+                path, media_type="application/octet-stream", filename=artifact.name,
+                headers={"X-Content-SHA256": artifact.sha256},
+            )
 
     @app.get("/v1/jobs")
     def list_jobs(
@@ -390,6 +511,38 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     temporary_path.unlink(missing_ok=True)
                 except OSError:
                     pass
+
+    @app.put("/internal/v1/attempts/{attempt_id}/logs/{sequence}")
+    async def upload_log(
+        request: Request, attempt_id: uuid.UUID, sequence: int,
+        x_attempt_fence: int = Header(alias="X-Attempt-Fence"),
+        x_log_stream: str = Header(alias="X-Log-Stream"),
+        x_content_sha256: str = Header(alias="X-Content-SHA256"),
+        authorization: str | None = Header(default=None),
+    ):
+        if x_attempt_fence < 1 or not re.fullmatch(r"[0-9a-f]{64}", x_content_sha256):
+            raise ServiceError(422, "INVALID_LOG_CHUNK", "Log fence or checksum is invalid")
+        payload = bytearray()
+        async for chunk in request.stream():
+            payload.extend(chunk)
+            if len(payload) > MAX_LOG_CHUNK_BYTES:
+                raise ServiceError(413, "LOG_CHUNK_TOO_LARGE", "Log chunk exceeds 16 KiB")
+        with Session(app.state.engine, expire_on_commit=False) as session:
+            with session.begin():
+                worker = authenticate_worker(session, authorization)
+                result = append_log(
+                    session, worker, attempt_id, x_attempt_fence,
+                    sequence, x_log_stream, bytes(payload), x_content_sha256,
+                )
+            return result
+
+    @app.post("/internal/v1/attempts/{attempt_id}/logs/truncated")
+    def truncate_logs(attempt_id: uuid.UUID, body: HeartbeatRequest, authorization: str | None = Header(default=None)):
+        with Session(app.state.engine, expire_on_commit=False) as session:
+            with session.begin():
+                worker = authenticate_worker(session, authorization)
+                result = mark_logs_truncated(session, worker, attempt_id, body.fence)
+            return result
 
     @app.post("/internal/v1/attempts/{attempt_id}/heartbeat")
     def renew_lease(attempt_id: uuid.UUID, body: HeartbeatRequest, authorization: str | None = Header(default=None)):

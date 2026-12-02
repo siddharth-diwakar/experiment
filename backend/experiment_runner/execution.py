@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from .artifact_storage import file_sha256, stored_path
 from .models import Artifact, Attempt, Job, JobEvent, JobResult, Worker, WorkloadVersion, Workspace
-from .service import ServiceError
+from .service import ServiceError, set_submission_key_expiry
 
 
 LEASE_SECONDS = 30
@@ -199,6 +199,7 @@ def finish_cancellation(session: Session, job: Job, attempt: Attempt, now, *, cl
     job.status = "CANCELLED"
     job.current_attempt_id = None
     job.finished_at = now
+    set_submission_key_expiry(session, job.id, now)
     session.add(JobEvent(
         job_id=job.id, attempt_id=attempt.id, event_type="CANCELLED",
         safe_details={"cleanup_confirmed": cleanup_confirmed},
@@ -274,7 +275,7 @@ def _reject_json_constant(value: str):
     raise ValueError(f"invalid JSON constant: {value}")
 
 
-def _verify_manifest(session: Session, job: Job, attempt: Attempt, body: dict, artifact_root: Path) -> None:
+def _verify_manifest(session: Session, job: Job, attempt: Attempt, body: dict, artifact_root: Path, now) -> None:
     manifest = body.get("artifacts")
     if not isinstance(manifest, dict):
         raise ServiceError(422, "INVALID_RESULT", "Successful completion requires an artifact manifest")
@@ -307,6 +308,7 @@ def _verify_manifest(session: Session, job: Job, attempt: Attempt, body: dict, a
             if stored_metrics != body["metrics"]:
                 raise ServiceError(422, "INVALID_RESULT", "Staged metrics differ from completion metrics")
         artifact.state = "COMMITTED"
+        artifact.expires_at = now + timedelta(days=7)
 
 
 def _finish_failed_attempt(session: Session, job: Job, attempt: Attempt, now, error_code: str, *, lost: bool) -> None:
@@ -331,6 +333,7 @@ def _finish_failed_attempt(session: Session, job: Job, attempt: Attempt, now, er
         job.status = "FAILED"
         job.failure_code = "ATTEMPTS_EXHAUSTED" if error_code in RETRYABLE_ERRORS else error_code
         job.finished_at = now
+        set_submission_key_expiry(session, job.id, now)
         session.add(JobEvent(
             job_id=job.id, attempt_id=attempt.id, event_type="FAILED",
             safe_details={"error_code": job.failure_code},
@@ -368,12 +371,13 @@ def complete(session: Session, worker: Worker, attempt_id: uuid.UUID, body: dict
         errors = list(Draft202012Validator(job.workload_version.result_schema).iter_errors(metrics))
         if errors or metrics.get("parameters") != job.resolved_parameters:
             raise ServiceError(422, "INVALID_RESULT", "Metrics do not match the approved result contract")
-        _verify_manifest(session, job, attempt, body, artifact_root)
+        _verify_manifest(session, job, attempt, body, artifact_root, now)
         attempt.phase = "PUBLISHING"
         attempt.status = "SUCCEEDED"
         job.status = "SUCCEEDED"
         job.authoritative_attempt_id = attempt.id
         job.finished_at = now
+        set_submission_key_expiry(session, job.id, now)
         session.add(JobResult(job_id=job.id, attempt_id=attempt.id, validated_metrics=metrics, manifest_hash=manifest_hash))
         session.add(JobEvent(job_id=job.id, attempt_id=attempt.id, event_type="RESULT_COMMITTED", safe_details={}))
     else:

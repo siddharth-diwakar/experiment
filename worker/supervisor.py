@@ -11,17 +11,180 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
+from queue import Empty, Full, Queue
 
 import docker
 import httpx
+from docker.types import LogConfig
 from jsonschema import Draft202012Validator, ValidationError
 
 
 HEARTBEAT_SECONDS = 5
 LEASE_SAFETY_SECONDS = 5
+LOG_CHUNK_BYTES = 16 * 1024
+LOG_ATTEMPT_BYTES = 5 * 1024 * 1024
+LOG_BUFFER_CHUNKS = 128
+
+
+class LogCapture:
+    """Read Docker's stdout and stderr into bounded chunks without blocking execution."""
+
+    def __init__(self, container):
+        self.container = container
+        self.chunks: Queue[tuple[str, bytes]] = Queue(maxsize=LOG_BUFFER_CHUNKS)
+        self.truncated = threading.Event()
+        self.stopped = threading.Event()
+        self.done = threading.Event()
+        self.thread = threading.Thread(target=self._read, name=f"logs-{container.id[:12]}", daemon=True)
+        self.enqueued_bytes = 0
+
+    def start(self):
+        self.thread.start()
+
+    def stop(self):
+        self.stopped.set()
+
+    def mark_truncated(self):
+        self.truncated.set()
+        self.stop()
+
+    def _enqueue(self, stream: str, payload: bytes):
+        if not payload or self.stopped.is_set():
+            return
+        if self.enqueued_bytes + len(payload) > LOG_ATTEMPT_BYTES:
+            self.mark_truncated()
+            return
+        try:
+            self.chunks.put_nowait((stream, payload))
+        except Full:
+            self.mark_truncated()
+            return
+        self.enqueued_bytes += len(payload)
+
+    def _read(self):
+        pending = {"stdout": bytearray(), "stderr": bytearray()}
+        try:
+            for frame in self.container.attach(stream=True, logs=True, demux=True):
+                if self.stopped.is_set():
+                    break
+                if isinstance(frame, bytes):
+                    frame = (frame, None)
+                for stream, data in zip(("stdout", "stderr"), frame):
+                    if not data:
+                        continue
+                    buffer = pending[stream]
+                    offset = 0
+                    while offset < len(data) and not self.stopped.is_set():
+                        room = LOG_CHUNK_BYTES - len(buffer)
+                        newline = data.find(b"\n", offset, offset + room)
+                        end = newline + 1 if newline >= 0 else min(len(data), offset + room)
+                        buffer.extend(data[offset:end])
+                        offset = end
+                        if newline >= 0 or len(buffer) == LOG_CHUNK_BYTES:
+                            self._enqueue(stream, bytes(buffer))
+                            buffer.clear()
+                    if buffer and not self.stopped.is_set():
+                        self._enqueue(stream, bytes(buffer))
+                        buffer.clear()
+            if not self.stopped.is_set():
+                for stream, buffer in pending.items():
+                    self._enqueue(stream, bytes(buffer))
+        except Exception as error:
+            print(f"log capture error: {error}", file=sys.stderr)
+            self.mark_truncated()
+        finally:
+            self.done.set()
+
+
+class LogUploader:
+    """Retry an uncertain upload with the same sequence and bytes."""
+
+    def __init__(self, client: httpx.Client, attempt_id: str, fence: int, capture: LogCapture):
+        self.client = client
+        self.attempt_id = attempt_id
+        self.fence = fence
+        self.capture = capture
+        self.sequence = 1
+        self.pending: tuple[str, bytes] | None = None
+        self.disabled = False
+        self.reported_truncation = False
+
+    def drain(self, lease_deadline: float):
+        if self.disabled or time.monotonic() >= lease_deadline:
+            return
+        if self.pending is None:
+            try:
+                self.pending = self.capture.chunks.get_nowait()
+            except Empty:
+                self._report_truncation(lease_deadline)
+                return
+        stream, payload = self.pending
+        path = f"/internal/v1/attempts/{self.attempt_id}/logs/{self.sequence}"
+        headers = {
+            "X-Attempt-Fence": str(self.fence), "X-Log-Stream": stream,
+            "X-Content-SHA256": hashlib.sha256(payload).hexdigest(),
+        }
+        try:
+            response = self.client.put(
+                path, content=payload, headers=headers,
+                timeout=min(1.0, max(0.01, lease_deadline - time.monotonic())),
+            )
+            if 400 <= response.status_code < 500:
+                self.disabled = True
+                self.capture.stop()
+                return
+            response.raise_for_status()
+            body = response.json()
+            if body.get("truncated"):
+                self.reported_truncation = True
+                self.capture.mark_truncated()
+            if body.get("accepted"):
+                self.sequence += 1
+            self.pending = None
+        except (httpx.TransportError, httpx.HTTPStatusError):
+            return
+
+    def _report_truncation(self, lease_deadline: float):
+        if not self.capture.truncated.is_set() or self.reported_truncation:
+            return
+        try:
+            response = self.client.post(
+                f"/internal/v1/attempts/{self.attempt_id}/logs/truncated",
+                json={"fence": self.fence},
+                timeout=min(1.0, max(0.01, lease_deadline - time.monotonic())),
+            )
+            if 400 <= response.status_code < 500:
+                self.disabled = True
+                return
+            response.raise_for_status()
+            self.reported_truncation = True
+        except (httpx.TransportError, httpx.HTTPStatusError):
+            return
+
+    def finish(self, lease_deadline: float):
+        self.capture.thread.join(timeout=0.3)
+        if not self.capture.done.is_set():
+            self.capture.mark_truncated()
+        deadline = min(lease_deadline, time.monotonic() + 3.0)
+        while not self.disabled and time.monotonic() < deadline:
+            if self.pending is None and self.capture.chunks.empty():
+                self._report_truncation(deadline)
+                if not self.capture.truncated.is_set() or self.reported_truncation or self.disabled:
+                    return
+            else:
+                self.drain(deadline)
+            if self.pending is not None:
+                time.sleep(0.05)
+            elif self.capture.truncated.is_set() and not self.reported_truncation:
+                time.sleep(0.05)
+        if self.pending is not None or not self.capture.chunks.empty():
+            self.capture.mark_truncated()
+            self.pending = None
+            self._report_truncation(lease_deadline)
 
 
 class ArtifactStorageFull(Exception):
@@ -165,6 +328,7 @@ def _container_options(assignment: dict, parameters_path: Path, output_dir: Path
         "memswap_limit": memory_bytes,
         "nano_cpus": int(limits["cpus"] * 1_000_000_000),
         "pids_limit": limits["pids"],
+        "log_config": LogConfig(type=LogConfig.types.JSON, config={"max-size": "5m", "max-file": "1"}),
         "tmpfs": {"/tmp": "rw,nosuid,noexec,size=64m"},
         "volumes": {
             str(parameters_path): {"bind": "/run/parameters.json", "mode": "ro"},
@@ -188,6 +352,8 @@ def run_assignment(
     next_heartbeat = time.monotonic() + HEARTBEAT_SECONDS
     work_dir = None
     container = None
+    log_capture = None
+    log_uploader = None
 
     def stop_for_cancellation() -> dict:
         nonlocal container
@@ -197,6 +363,8 @@ def run_assignment(
                 container.reload()
                 if container.status not in {"exited", "dead"}:
                     container.stop(timeout=5)
+                if log_uploader is not None:
+                    log_uploader.finish(lease_deadline)
                 container.remove(force=True)
                 container = None
                 cleanup_confirmed = True
@@ -222,6 +390,9 @@ def run_assignment(
             f"/internal/v1/attempts/{attempt_id}/started",
             {"fence": fence, "container_id": container.id},
         )
+        log_capture = LogCapture(container)
+        log_uploader = LogUploader(client, attempt_id, fence, log_capture)
+        log_capture.start()
         start = time.monotonic()
         runtime_limit = assignment["resource_limits"]["runtime_seconds"]
         scratch_limit = assignment["resource_limits"]["scratch_mib"] * 1024 * 1024
@@ -238,6 +409,7 @@ def run_assignment(
                     return stop_for_cancellation()
                 lease_deadline = _local_lease_deadline(renewed[1], renewed[0])
                 next_heartbeat = time.monotonic() + HEARTBEAT_SECONDS
+            log_uploader.drain(lease_deadline)
             container.reload()
             if container.status in {"exited", "dead"}:
                 break
@@ -252,7 +424,9 @@ def run_assignment(
             time.sleep(0.2)
         if forced_error:
             container.stop(timeout=5)
+            log_uploader.finish(lease_deadline)
             return {"fence": fence, "outcome": "FAILED", "error_code": forced_error, "exit_code": None}
+        log_uploader.finish(lease_deadline)
         renewed = _renew_lease(client, attempt_id, fence, lease_deadline)
         if renewed is None:
             return None
@@ -289,6 +463,8 @@ def run_assignment(
         print(f"worker filesystem error: {error}", file=sys.stderr)
         return {"fence": fence, "outcome": "FAILED", "error_code": "WORKER_TEMPORARY_FAILURE", "exit_code": None}
     finally:
+        if log_capture is not None:
+            log_capture.stop()
         if container is not None:
             try:
                 container.remove(force=True)

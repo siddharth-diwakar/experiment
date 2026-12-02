@@ -29,6 +29,10 @@ class FakeContainer:
         self.stopped = True
         self.status = "exited"
 
+    def attach(self, *, stream, logs, demux):
+        assert stream and logs and demux
+        return iter(())
+
 
 class FakeDocker:
     def __init__(self):
@@ -111,3 +115,60 @@ def test_cancellation_heartbeat_stops_container_before_ack(monkeypatch, tmp_path
     assert completion == {"cancelled": True, "fence": 1, "cleanup_confirmed": True}
     assert docker_client.container.stopped
     assert docker_client.container.removed
+
+
+def test_log_capture_preserves_streams_and_bounds_long_lines():
+    class OutputContainer(FakeContainer):
+        def attach(self, **kwargs):
+            return iter([(b"short\n" + b"x" * (supervisor.LOG_CHUNK_BYTES + 3), b"error\n")])
+
+    capture = supervisor.LogCapture(OutputContainer())
+    capture.start()
+    capture.thread.join(timeout=1)
+    assert capture.done.is_set()
+    chunks = []
+    while not capture.chunks.empty():
+        chunks.append(capture.chunks.get_nowait())
+    assert chunks == [
+        ("stdout", b"short\n"),
+        ("stdout", b"x" * supervisor.LOG_CHUNK_BYTES),
+        ("stdout", b"xxx"),
+        ("stderr", b"error\n"),
+    ]
+
+
+def test_log_upload_retries_same_sequence_and_reports_buffer_overflow(monkeypatch):
+    monkeypatch.setattr(supervisor, "LOG_BUFFER_CHUNKS", 1)
+    capture = supervisor.LogCapture(FakeContainer())
+    capture._enqueue("stdout", b"first\n")
+    capture._enqueue("stderr", b"lost\n")
+    assert capture.truncated.is_set()
+
+    class FlakyClient:
+        def __init__(self):
+            self.puts = []
+            self.posts = []
+
+        def put(self, path, *, content, headers, timeout):
+            self.puts.append((path, content, headers))
+            if len(self.puts) == 1:
+                raise httpx.ReadTimeout("uncertain upload")
+            return httpx.Response(
+                200, json={"accepted": True, "truncated": False},
+                request=httpx.Request("PUT", f"http://test{path}"),
+            )
+
+        def post(self, path, *, json, timeout):
+            self.posts.append((path, json))
+            return httpx.Response(200, json={"truncated": True}, request=httpx.Request("POST", f"http://test{path}"))
+
+    client = FlakyClient()
+    uploader = supervisor.LogUploader(client, "attempt-1", 4, capture)
+    deadline = time.monotonic() + 10
+    uploader.drain(deadline)
+    uploader.drain(deadline)
+    uploader.drain(deadline)
+    assert client.puts[0] == client.puts[1]
+    assert client.puts[0][0].endswith("/logs/1")
+    assert uploader.sequence == 2
+    assert client.posts == [("/internal/v1/attempts/attempt-1/logs/truncated", {"fence": 4})]

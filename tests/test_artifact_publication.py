@@ -116,7 +116,10 @@ def test_incomplete_result_cannot_publish_and_replay_is_idempotent(database_url,
         assert published.status_code == 200, published.text
         detail = client.get(f"/v1/jobs/{job_id}").json()
         assert detail["result"] == METRICS
-        assert detail["artifacts"] == [{"name": "metrics.json", "sha256": digest, "size_bytes": len(content)}]
+        assert len(detail["artifacts"]) == 1
+        assert {key: detail["artifacts"][0][key] for key in ("name", "sha256", "size_bytes", "state")} == {
+            "name": "metrics.json", "sha256": digest, "size_bytes": len(content), "state": "COMMITTED",
+        }
         engine = create_engine(database_url)
         with Session(engine) as session, session.begin():
             session.get(Attempt, uuid.UUID(assignment["attempt_id"])).lease_expires_at = (

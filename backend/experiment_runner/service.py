@@ -4,9 +4,10 @@ import copy
 import hashlib
 import json
 import uuid
+from datetime import timedelta
 
 from jsonschema import Draft202012Validator
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from .models import Job, JobEvent, SubmissionKey, User, WorkloadVersion, Workspace
@@ -20,6 +21,13 @@ class ServiceError(Exception):
         self.status_code = status_code
         self.code = code
         self.field_errors = field_errors
+
+
+def set_submission_key_expiry(session: Session, job_id: uuid.UUID, finished_at) -> None:
+    session.execute(
+        update(SubmissionKey).where(SubmissionKey.job_id == job_id)
+        .values(expires_at=finished_at + timedelta(days=30))
+    )
 
 
 def _fill_defaults(value: object, schema: dict) -> object:

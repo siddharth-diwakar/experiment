@@ -41,7 +41,7 @@ def database_url(monkeypatch):
     engine = create_engine(url)
     with engine.begin() as connection:
         connection.execute(text(
-            "TRUNCATE artifacts, job_results, attempts, workers, job_events, submission_keys, jobs, "
+            "TRUNCATE log_chunks, artifacts, job_results, attempts, workers, job_events, submission_keys, jobs, "
             "workload_versions, users, workspaces RESTART IDENTITY CASCADE"
         ))
     with Session(engine) as session, session.begin():

@@ -9,7 +9,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .models import Attempt, Job, JobEvent, SubmissionKey, User, WorkloadVersion, Workspace
-from .service import ServiceError
+from .service import ServiceError, set_submission_key_expiry
 
 
 CANCELLATION_SECONDS = 15
@@ -37,6 +37,7 @@ def cancel_job(session: Session, actor: User, job_id: uuid.UUID) -> Job:
         job.status = "CANCELLED"
         job.cancellation_deadline_at = now
         job.finished_at = now
+        set_submission_key_expiry(session, job.id, now)
         session.add(JobEvent(job_id=job.id, event_type="CANCELLED", safe_details={"queued": True}))
     elif job.status == "RUNNING":
         job.status = "CANCEL_REQUESTED"

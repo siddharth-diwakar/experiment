@@ -13,6 +13,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     Integer,
+    LargeBinary,
     String,
     UniqueConstraint,
     Uuid,
@@ -178,6 +179,7 @@ class Attempt(Base):
     error_code: Mapped[str | None] = mapped_column(String(50))
     completion_manifest_hash: Mapped[str | None] = mapped_column(String(64))
     cleanup_confirmed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    logs_truncated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     __table_args__ = (
         UniqueConstraint("job_id", "id", name="uq_attempt_job_id"),
         UniqueConstraint("job_id", "attempt_no", name="uq_attempt_job_number"),
@@ -221,4 +223,22 @@ class Artifact(Base):
         UniqueConstraint("attempt_id", "name", name="uq_artifact_attempt_name"),
         CheckConstraint("size_bytes >= 0", name="ck_artifact_size_nonnegative"),
         CheckConstraint("state IN ('STAGED','COMMITTED','EXPIRED')", name="ck_artifact_state"),
+    )
+
+
+class LogChunk(Base):
+    __tablename__ = "log_chunks"
+
+    attempt_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("attempts.id"), primary_key=True)
+    sequence: Mapped[int] = mapped_column(Integer, primary_key=True)
+    stream: Mapped[str] = mapped_column(String(6), nullable=False)
+    payload: Mapped[bytes | None] = mapped_column(LargeBinary)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    payload_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    ingested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+    expired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    __table_args__ = (
+        CheckConstraint("sequence > 0", name="ck_log_sequence_positive"),
+        CheckConstraint("stream IN ('stdout','stderr')", name="ck_log_stream"),
+        CheckConstraint("size_bytes >= 0 AND size_bytes <= 16384", name="ck_log_chunk_size"),
     )
