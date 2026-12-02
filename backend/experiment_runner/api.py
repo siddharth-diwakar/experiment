@@ -15,13 +15,17 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal
 
+import httpx
+from authlib.integrations.base_client.errors import OAuthError
+from authlib.integrations.starlette_client import OAuth
 from fastapi import FastAPI, Header, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import create_engine, func, select, text, tuple_
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
+from starlette.middleware.sessions import SessionMiddleware
 
 from .artifact_storage import file_sha256, publish_file, stored_path
 from .execution import (
@@ -30,7 +34,10 @@ from .execution import (
 )
 from .job_controls import can_control, cancel_job, retry_job
 from .history import MAX_LOG_CHUNK_BYTES, append_log, mark_logs_truncated
-from .human_auth import authenticate_user_token
+from .human_auth import (
+    CSRF_COOKIE, SESSION_COOKIE, SESSION_DAYS, authenticate_browser_session,
+    authenticate_user_token, create_browser_session, revoke_browser_session, validate_browser_csrf,
+)
 from .models import Artifact, Attempt, Job, JobEvent, JobResult, LogChunk, User, WorkloadVersion
 from .service import ServiceError, submit_job
 from .settings import Settings
@@ -100,6 +107,15 @@ def _actor(request: Request, session: Session) -> User:
     authorization = request.headers.get("Authorization")
     if authorization is not None:
         return authenticate_user_token(session, authorization)
+    browser_cookie = request.cookies.get(SESSION_COOKIE)
+    if browser_cookie is not None:
+        actor, browser_session = authenticate_browser_session(session, browser_cookie)
+        if request.method not in {"GET", "HEAD", "OPTIONS"}:
+            validate_browser_csrf(
+                browser_session, request.headers.get("X-CSRF-Token"), request.cookies.get(CSRF_COOKIE)
+            )
+        request.state.browser_session = browser_session
+        return actor
     if not request.app.state.settings.demo_mode:
         raise ServiceError(401, "AUTH_REQUIRED", "Human authentication is required")
     try:
@@ -177,6 +193,21 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="Experiment Runner", version="0.1.0", lifespan=lifespan)
     app.state.settings = settings
     app.state.engine = create_engine(settings.database_url, pool_pre_ping=True)
+    app.state.github_oauth = None
+    if settings.github_client_id:
+        oauth = OAuth()
+        app.state.github_oauth = oauth.register(
+            name="github", client_id=settings.github_client_id, client_secret=settings.github_client_secret,
+            authorize_url="https://github.com/login/oauth/authorize",
+            access_token_url="https://github.com/login/oauth/access_token",
+            api_base_url="https://api.github.com/",
+            client_kwargs={"code_challenge_method": "S256", "scope": ""},
+        )
+        app.add_middleware(
+            SessionMiddleware, secret_key=settings.oauth_state_secret,
+            session_cookie="er_oauth_state", max_age=600, same_site="lax",
+            https_only=settings.public_base_url.startswith("https://"),
+        )
 
     @app.middleware("http")
     async def request_id(request: Request, call_next):
@@ -207,6 +238,67 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         with app.state.engine.connect() as connection:
             connection.execute(text("SELECT 1"))
         return {"status": "ok", "checks": ["database"]}
+
+    @app.get("/auth/github/login")
+    async def github_login(request: Request):
+        if app.state.github_oauth is None:
+            raise ServiceError(503, "GITHUB_LOGIN_DISABLED", "GitHub login is not configured")
+        callback_url = settings.public_base_url.rstrip("/") + "/auth/github/callback"
+        return await app.state.github_oauth.authorize_redirect(request, callback_url)
+
+    @app.get("/auth/github/callback")
+    async def github_callback(request: Request):
+        if app.state.github_oauth is None:
+            raise ServiceError(503, "GITHUB_LOGIN_DISABLED", "GitHub login is not configured")
+        try:
+            token = await app.state.github_oauth.authorize_access_token(request)
+        except OAuthError as error:
+            raise ServiceError(401, "GITHUB_LOGIN_FAILED", "GitHub login could not be verified") from error
+        except httpx.HTTPError as error:
+            raise ServiceError(502, "GITHUB_UNAVAILABLE", "GitHub login is unavailable") from error
+        if not token.get("access_token"):
+            raise ServiceError(401, "GITHUB_LOGIN_FAILED", "GitHub login could not be verified")
+        try:
+            profile_response = await app.state.github_oauth.get(
+                "user", token=token, headers={"Accept": "application/vnd.github+json"}
+            )
+            profile_response.raise_for_status()
+            profile = profile_response.json()
+        except (httpx.HTTPError, ValueError) as error:
+            raise ServiceError(502, "GITHUB_UNAVAILABLE", "GitHub identity could not be checked") from error
+        github_id = profile.get("id") if isinstance(profile, dict) else None
+        if isinstance(github_id, bool) or not isinstance(github_id, int) or github_id <= 0:
+            raise ServiceError(502, "GITHUB_INVALID_IDENTITY", "GitHub returned an invalid identity")
+        with Session(app.state.engine) as session, session.begin():
+            user = session.scalar(select(User).where(User.github_numeric_id == github_id, User.enabled.is_(True)))
+            if user is None:
+                raise ServiceError(403, "USER_NOT_INVITED", "This GitHub identity is not invited")
+            _, raw_session, raw_csrf = create_browser_session(session, user)
+        secure = settings.public_base_url.startswith("https://")
+        response = RedirectResponse(url="/v1/me", status_code=303)
+        response.headers["Cache-Control"] = "no-store"
+        response.set_cookie(
+            SESSION_COOKIE, raw_session, max_age=SESSION_DAYS * 86400,
+            httponly=True, secure=secure, samesite="lax", path="/",
+        )
+        response.set_cookie(
+            CSRF_COOKIE, raw_csrf, max_age=SESSION_DAYS * 86400,
+            httponly=False, secure=secure, samesite="lax", path="/",
+        )
+        return response
+
+    @app.post("/auth/logout")
+    def logout(request: Request):
+        if request.headers.get("Authorization") is not None or request.cookies.get(SESSION_COOKIE) is None:
+            raise ServiceError(401, "AUTH_REQUIRED", "A browser session is required")
+        with Session(app.state.engine) as session, session.begin():
+            _actor(request, session)
+            revoke_browser_session(request.state.browser_session)
+        response = Response(status_code=204)
+        response.delete_cookie(SESSION_COOKIE, path="/")
+        response.delete_cookie(CSRF_COOKIE, path="/")
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.get("/v1/me")
     def current_user(request: Request):

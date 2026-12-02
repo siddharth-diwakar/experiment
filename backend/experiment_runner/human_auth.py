@@ -9,12 +9,17 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .models import User, UserApiToken, Workspace
+from .models import BrowserSession, User, UserApiToken, Workspace
 from .service import ServiceError
 
 
 TOKEN_PREFIX = "er_user_"
 TOKEN_PATTERN = re.compile(r"er_user_[A-Za-z0-9_-]{43}\Z")
+SESSION_COOKIE = "er_session"
+CSRF_COOKIE = "er_csrf"
+SESSION_PATTERN = re.compile(r"er_session_[A-Za-z0-9_-]{43}\Z")
+CSRF_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}\Z")
+SESSION_DAYS = 7
 
 
 def create_workspace(session: Session, name: str) -> Workspace:
@@ -85,3 +90,43 @@ def authenticate_user_token(session: Session, authorization: str) -> User:
     if user is None or not user.enabled:
         raise ServiceError(401, "INVALID_USER_TOKEN", "User token is invalid or expired")
     return user
+
+
+def create_browser_session(session: Session, user: User) -> tuple[BrowserSession, str, str]:
+    raw_session = "er_session_" + secrets.token_urlsafe(32)
+    raw_csrf = secrets.token_urlsafe(32)
+    record = BrowserSession(
+        user_id=user.id,
+        session_hash=hashlib.sha256(raw_session.encode("ascii")).hexdigest(),
+        csrf_hash=hashlib.sha256(raw_csrf.encode("ascii")).hexdigest(),
+        expires_at=datetime.now(timezone.utc) + timedelta(days=SESSION_DAYS),
+    )
+    session.add(record)
+    session.flush()
+    return record, raw_session, raw_csrf
+
+
+def authenticate_browser_session(session: Session, raw: str) -> tuple[User, BrowserSession]:
+    if not SESSION_PATTERN.fullmatch(raw):
+        raise ServiceError(401, "INVALID_SESSION", "Browser session is invalid or expired")
+    digest = hashlib.sha256(raw.encode("ascii")).hexdigest()
+    record = session.scalar(select(BrowserSession).where(BrowserSession.session_hash == digest))
+    if record is None or record.revoked_at is not None or record.expires_at <= datetime.now(timezone.utc):
+        raise ServiceError(401, "INVALID_SESSION", "Browser session is invalid or expired")
+    user = session.get(User, record.user_id)
+    if user is None or not user.enabled:
+        raise ServiceError(401, "INVALID_SESSION", "Browser session is invalid or expired")
+    return user, record
+
+
+def validate_browser_csrf(record: BrowserSession, header: str | None, cookie: str | None) -> None:
+    if not header or not cookie or not CSRF_PATTERN.fullmatch(header) or not secrets.compare_digest(header, cookie):
+        raise ServiceError(403, "CSRF_REQUIRED", "A matching CSRF token is required")
+    digest = hashlib.sha256(header.encode("ascii")).hexdigest()
+    if not secrets.compare_digest(digest, record.csrf_hash):
+        raise ServiceError(403, "CSRF_REQUIRED", "A matching CSRF token is required")
+
+
+def revoke_browser_session(record: BrowserSession) -> None:
+    if record.revoked_at is None:
+        record.revoked_at = datetime.now(timezone.utc)

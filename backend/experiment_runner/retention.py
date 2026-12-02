@@ -11,7 +11,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session
 
 from .artifact_storage import stored_path
-from .models import Artifact, Attempt, Job, JobEvent, JobResult, LogChunk, SubmissionKey, Workspace
+from .models import Artifact, Attempt, BrowserSession, Job, JobEvent, JobResult, LogChunk, SubmissionKey, Workspace
 from .settings import Settings
 
 
@@ -188,9 +188,18 @@ def cleanup_once(engine: Engine, root: Path, *, batch_size: int = 100) -> dict[s
     expired_logs = sum(_expire_logs(engine, attempt_id) for attempt_id in log_attempt_ids)
     unreferenced_files = _remove_unreferenced_files(engine, root, now)
     purged_jobs = sum(_purge_job(engine, root, job_id) for job_id in old_job_ids)
+    with Session(engine) as session, session.begin():
+        old_session_ids = session.scalars(
+            select(BrowserSession.id).where(or_(
+                BrowserSession.expires_at <= now, BrowserSession.revoked_at.is_not(None),
+            )).order_by(BrowserSession.created_at, BrowserSession.id).limit(batch_size)
+        ).all()
+        if old_session_ids:
+            session.execute(delete(BrowserSession).where(BrowserSession.id.in_(old_session_ids)))
     return {
         "expired_artifacts": expired_artifacts, "expired_log_chunks": expired_logs,
         "removed_unreferenced_files": unreferenced_files, "purged_jobs": purged_jobs,
+        "purged_browser_sessions": len(old_session_ids),
     }
 
 
